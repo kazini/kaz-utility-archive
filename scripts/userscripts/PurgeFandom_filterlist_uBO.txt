@@ -1,0 +1,103 @@
+! Title: PurgeFandom
+! Expires: 5 days
+! Homepage: https://gist.github.com/kazini/841cb5fea0ce24583105a523f6f7c377
+! ==================================================================
+! Filter for uBlock Origin that removes Fandom's branding, and redesigns elements for a cleaner and less obtrusive UI. It keeps the community features, just out of your face.
+! Pending an update, but should still work fine and make a significant impact in feeling like life is worth living while browsing a Fandom wiki page.
+! 
+! ## How to import
+! 1. Open uBlock Origin's menu
+! 2. Click the cog for options ("Open the dashboard")
+! 3. Go to "Filter lists"
+4. Scroll down to "Custom" and check import
+5. Paste this file's raw GitHub URL: https://gist.githubusercontent.com/kazini/841cb5fea0ce24583105a523f6f7c377/raw/PurgeFandom_filterlist_uBO.txt
+! 
+! ==================================================================
+!fandom branding
+fandom.com##.global-footer
+fandom.com##.global-top-navigation__fandom-logo
+fandom.com##.community-navigation__fandom-heart
+
+! other stuff
+fandom.com##.mcf-wrapper
+fandom.com##.wds-global-footer
+fandom.com##.global-navigation
+fandom.com##.fandom-sticky-header:style(left:0 !important)
+fandom.com##.search-modal:style(left:0 !important)
+fandom.com##.page-side-tool:not(div):not(.content-size-toggle)
+
+! clean up UI
+fandom.com##.top-ads-container
+fandom.com##.page__right-rail
+fandom.com##.register.global-action__item > .global-action__link.wds-button
+fandom.com##.highlight__action-wrapper
+fandom.com###WikiaBar
+fandom.com###global-explore-navigation
+
+! fix layout
+fandom.com##.main-container:style(width: 100% !important; max-width: 100% !important; margin-left: 0 !important; margin-right: 0 !important; padding-left: 0 !important; padding-right: 0 !important;)
+fandom.com##.fandom-community-header__background:style(height: 100% !important; width: 100% !important; aspect-ratio: auto !important; background-size: cover !important)
+
+! header management
+!fandom.com##.fandom-sticky-header, .fandom-sticky-header *:style(background-color: var(--fandom-global-nav-background-color) !important; color: var(--theme-sticky-nav-text-color) !important; fandom-top-nav-icon-color: var(--fandom-secondary-button-color) !important; fandom-top-nav-icon-color--hover: var(--fandom-global-nav-link-color);)
+fandom.com##.fandom-sticky-header, .fandom-sticky-header *:style(background-color: var(--fandom-global-nav-background-color) !important; color: var(--theme-sticky-nav-text-color) !important;)
+
+! make sticky header always visible -- needs scriptlet for interactibility persistence
+!fandom.com##.global-top-navigation:style(visibility: hidden !important;)
+fandom.com##.global-navigation:style(visibility: hidden !important; pointer-events: none !important;)
+fandom.com##.global-top-navigation__action-wrapper:style(visibility: visible !important; pointer-events: auto !important;)
+fandom.com##.fandom-sticky-header:style(transform: translateY(100%) !important;)
+fandom.com##.fandom-sticky-header:remove-attr(inert)
+fandom.com##+js(ra, inert, .fandom-sticky-header, stay)
+fandom.com##.fandom-sticky-header:not(.is-visible) .wiki-tools:style(display: none !important;)
+!fandom.com##.fandom-sticky-header:not(.is-visible) .fandom-community-header__local-navigation:style(display: none !important;)
+fandom.com##.fandom-sticky-header:not(.is-visible) .fandom-community-header__local-navigation > .wds-tabs > li:not(.explore-menu):style(display: none !important;)
+fandom.com##.fandom-sticky-header:not(.is-visible) .wds-tabs:style(display: block !important; height: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; border: none !important; line-height: 0 !important; overflow: visible !important;)
+fandom.com##li.wds-dropdown.explore-menu .wds-dropdown__toggle-chevron
+fandom.com##li.wds-dropdown.explore-menu .wds-dropdown__placeholder
+! page title explore
+fandom.com##.fandom-community-header__community-name-wrapper:style(anchor-name: --titlename_anchor !important;)
+fandom.com##.fandom-community-header li.wds-dropdown.explore-menu:style(position: fixed !important; position-anchor: --titlename_anchor !important; top: anchor(top) !important; left: anchor(left) !important; width: anchor-size(width) !important; height: anchor-size(height) !important; z-index: 99999 !important; display: block !important; pointer-events: auto !important; background: transparent !important;)
+! sticky title explore
+fandom.com##.fandom-sticky-header__sitename:style(anchor-name: --headername_anchor !important;)
+fandom.com##.fandom-sticky-header li.wds-dropdown.explore-menu:style(position-anchor: --headername_anchor !important; position: fixed !important; top: anchor(top) !important; left: anchor(left) !important; width: anchor-size(width) !important; height: anchor-size(height) !important; z-index: 99999 !important; display: block !important; pointer-events: auto !important; background: transparent !important;)
+!fandom.com##.fandom-sticky-header__sitename:not(.is-visible) li.wds-dropdown.explore-menu:style(position-anchor: --logo_anchor !important;)
+fandom.com##.fandom-sticky-header.is-visible li.wds-dropdown.explore-menu:style(position-anchor: --headername_anchor !important;)
+
+! cleanup annoying elements
+fandom.com##[class^="ArticleAnonymousComments_anonymousCommentsTitle"]
+fandom.com##[class^="ArticleDiscussionsAnonymous-module_icon"]:style(transform: translateY(-10px);)
+fandom.com##[class^="ArticleAnonymousComments_anonymousCommentsSubtitle"]
+fandom.com##[class^="ArticleAnonymousComments_anonymousCommentsFooter"]
+fandom.com##[class^="ArticleDiscussionsAnonymous-module_footer"]
+fandom.com##[class^="ArticleDiscussionsAnonymous-module_description"]
+fandom.com##[class^="ArticleDiscussionsAnonymous-module_header"]
+fandom.com##[class^="wds-avatar FormEntryPoint_avatar_"]
+fandom.com##[class^="FormEntryPoint_text__"]:style(zoom: 0.7 !important;)
+fandom.com##[class^="wds-avatar EntityHeader_avatar_"]:style(zoom: 1.1 !important;)
+fandom.com###mw-data-after-content [class^="page-footer"]
+fandom.com##.license-description
+fandom.com##.sign-in__register-text
+fandom.com##.notifications-placeholder
+fandom.com##.wds-mobile-drawer
+! fandom newsletter prompt
+fandom.com##.uQP23SdFpRHHK2wMpaO6.HRX08D7AyYv7t9kR6MYq.azf_SP369Y_qhH4oqe0a
+! remove related communities from search
+fandom.com##.unified-search__layout__right-rail
+fandom.com##.unified-search__layout:style(grid-template-areas: "left left main main main main main main main main main main" !important)
+fandom.com##[class^="page-counter__"]
+fandom.com##.wds-button[title="Discuss"]
+fandom.com##[data-tracking-label^="comments-button"]
+fandom.com##[class^="page-header__collections-text-"]
+fandom.com##.page-side-tools__wrapper *:style(position: static !important;)
+fandom.com##.fandom-sticky-header .wiki-tools [data-tracking-label^="recent-changes"]
+!fandom.com##.sign-in__dropdown-content .global-action__register-link
+!fandom.com##.sign-in__dropdown-content hr
+fandom.com##.sign-in__dropdown-content
+fandom.com##.sign-in__dropdown::before
+fandom.com##.sign-in__dropdown::after
+! move obtrusive "my fandom" on profile to invisible avatar clickable
+fandom.com##.user-panel__avatar img:style(anchor-name: --avatar-anchor !important; position: relative !important; z-index: 1 !important;)
+fandom.com##.user-panel__my-fandom:style(position: fixed !important; top: anchor(--avatar-anchor top) !important; left: anchor(--avatar-anchor left) !important; width: anchor-size(--avatar-anchor width) !important; height: anchor-size(--avatar-anchor height) !important; z-index: 2 !important; opacity: 0 !important; cursor: pointer !important; pointer-events: auto !important; display: block !important;)
+fandom.com##[class^="CollectionCard-module_brandImageWrapper__"]
+fandom.com##.wds-cards__thumbnail.wds-cards__thumbnail--placeholder
