@@ -1,9 +1,15 @@
 // ==UserScript==
 // @name         Steam Workshop Mirror Downloader
-// @namespace    http://tampermonkey.net/
-// @version      11.6
 // @description  Download Steam Workshop items and whole collections from mirror sources (SkyMods, GGNetwork). Based on Cerulean's userscript.
 // @author       Kazini
+// @license      APACHE 2.0
+// @namespace    https://github.com/Kazini
+// @homepageURL  https://github.com/Kazini
+// @downloadURL  https://raw.githubusercontent.com/kazini/kaz-utility-archive/main/scripts/userscripts/steam-workshop-mirror-downloader.user.js
+// @updateURL    https://raw.githubusercontent.com/kazini/kaz-utility-archive/main/scripts/userscripts/steam-workshop-mirror-downloader.user.js
+//
+// @version      11.6
+//
 // @match        https://steamcommunity.com/sharedfiles/filedetails/*
 // @match        https://steamcommunity.com/workshop/filedetails/*
 // @grant        GM_xmlhttpRequest
@@ -19,10 +25,6 @@
 // @connect      beta.skymods.io
 // @connect      modsbase.com
 // @connect      cloud.ovh.net
-// @license      MIT
-// @homepageURL  https://gist.github.com/kazini/52d151a408a7ebce32d94b6dc87aa6f3
-// @downloadURL  https://gist.githubusercontent.com/kazini/52d151a408a7ebce32d94b6dc87aa6f3/raw/steam-workshop-mirror-downloader.user.js
-// @updateURL    https://gist.githubusercontent.com/kazini/52d151a408a7ebce32d94b6dc87aa6f3/raw/steam-workshop-mirror-downloader.user.js
 // ==/UserScript==
 
 (function () {
