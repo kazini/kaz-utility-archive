@@ -1,8 +1,9 @@
 // ==UserScript==
 // @name         Android Double Pinch to Fullscreen
-// @namespace    https://gist.github.com/Kazini
-// @version      2.4.3
+// @namespace    https://github.com/Kazini
 // @author       Kazini
+// @license      APACHE 2.0
+// @version      2.4.3
 // @description  Toggle fullscreen with two zoom-out gestures started within 2s (works even when already fully zoomed out); remembers the state per base site. Never blocks zoom. Includes a draggable floating Back button in fullscreen.
 // @match        *://*/*
 // @updateURL    https://github.com/kazini/kaz-utility-archive/raw/refs/heads/main/scripts/userscripts/android-double-pinch-to-fullscreen.user.js
