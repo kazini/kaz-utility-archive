@@ -1,6 +1,6 @@
 ! Title: PurgeFandom
 ! Expires: 5 days
-! Homepage: https://gist.github.com/kazini/841cb5fea0ce24583105a523f6f7c377
+! Homepage: https://gist.github.com/kazini/kaz-utility-archive/
 ! ==================================================================
 ! Filter for uBlock Origin that removes Fandom's branding, and redesigns elements for a cleaner and less obtrusive UI. It keeps the community features, just out of your face.
 ! Pending an update, but should still work fine and make a significant impact in feeling like life is worth living while browsing a Fandom wiki page.
@@ -10,7 +10,7 @@
 ! 2. Click the cog for options ("Open the dashboard")
 ! 3. Go to "Filter lists"
 4. Scroll down to "Custom" and check import
-5. Paste this file's raw GitHub URL: https://gist.githubusercontent.com/kazini/841cb5fea0ce24583105a523f6f7c377/raw/PurgeFandom_filterlist_uBO.txt
+5. Paste this file's raw GitHub URL: https://raw.githubusercontent.com/kazini/kaz-utility-archive/main/scripts/userscripts/PurgeFandom_filterlist_uBO.txt
 ! 
 ! ==================================================================
 !fandom branding

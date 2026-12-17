@@ -5,8 +5,8 @@
 // @author       Kazini
 // @description  Toggle fullscreen with two zoom-out gestures started within 2s (works even when already fully zoomed out); remembers the state per base site. Never blocks zoom. Includes a draggable floating Back button in fullscreen.
 // @match        *://*/*
-// @updateURL    https://gist.github.com/kazini/a5317adea4e6dcb716554e5e1698d4d3/raw/f2a6526a3aeb0569af3e725883c04f6cab05b2df/android-double-pinch-to-fullscreen.user.js
-// @downloadURL  https://gist.github.com/kazini/a5317adea4e6dcb716554e5e1698d4d3/raw/f2a6526a3aeb0569af3e725883c04f6cab05b2df/android-double-pinch-to-fullscreen.user.js
+// @updateURL    https://raw.githubusercontent.com/kazini/kaz-utility-archive/main/scripts/userscripts/android-double-pinch-to-fullscreen.user.js
+// @downloadURL  https://raw.githubusercontent.com/kazini/kaz-utility-archive/main/scripts/userscripts/android-double-pinch-to-fullscreen.user.js
 // @noframes
 // @run-at       document-start
 // @grant        GM_getValue
