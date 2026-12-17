@@ -10,7 +10,7 @@
 ! 2. Click the cog for options ("Open the dashboard")
 ! 3. Go to "Filter lists"
 4. Scroll down to "Custom" and check import
-5. Paste this file's raw GitHub URL: https://raw.githubusercontent.com/kazini/kaz-utility-archive/main/scripts/userscripts/PurgeFandom_filterlist_uBO.txt
+5. Paste this file's raw GitHub URL: https://raw.githubusercontent.com/kazini/kaz-utility-archive/refs/heads/main/scripts/userscripts/PurgeFandom_filterlist_uBO.txt
 ! 
 ! ==================================================================
 !fandom branding
