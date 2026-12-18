@@ -1,0 +1,1 @@
+{ "name": "userscript-dev-kit", "private": true, "scripts": { "test": "sh run-all.sh" }, "dependencies": { "jsdom": "*", "fake-indexeddb": "*" } }
