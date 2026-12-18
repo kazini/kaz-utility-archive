@@ -1,0 +1,1 @@
+CreateObject("WScript.Shell").Run """C:\Users\Kazini\Vault\Programas\Tools\.RUNTIME_SCRIPTS\process_killer\process_killer.bat""", 0, False

@@ -7,9 +7,8 @@
 // @homepageURL  https://github.com/Kazini
 // @downloadURL  https://raw.githubusercontent.com/kazini/kaz-utility-archive/main/scripts/userscripts/steam-workshop-mirror-downloader.user.js
 // @updateURL    https://raw.githubusercontent.com/kazini/kaz-utility-archive/main/scripts/userscripts/steam-workshop-mirror-downloader.user.js
-//
-// @version      11.6
-//
+// @version      11.7
+// 
 // @match        https://steamcommunity.com/sharedfiles/filedetails/*
 // @match        https://steamcommunity.com/workshop/filedetails/*
 // @grant        GM_xmlhttpRequest
@@ -18,6 +17,13 @@
 // @grant        GM_setClipboard
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_cookie
+// @grant        GM_deleteValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
+// @match        https://skymods.io/*
+// @match        https://beta.skymods.io/*
+// @match        https://modsbase.com/*
 // @connect      api.ggntw.com
 // @connect      cdn.ggntw.com
 // @connect      ggntw.com
@@ -25,6 +31,7 @@
 // @connect      beta.skymods.io
 // @connect      modsbase.com
 // @connect      cloud.ovh.net
+// 
 // ==/UserScript==
 
 (function () {
@@ -40,10 +47,21 @@
         autoOpenTabs: false,
         // Experimental: show a site's human check in an in-page frame when the site allows
         // framing (falls back to a small window or a tab when it doesn't).
-        iframeCheck: true,
+        // Requests to the mirror sites go one at a time instead of several at once.
+        oneRequestAtATime: true,
+        iframeCheck: false,
         // How the file is downloaded: 'browser' hands the link to the browser itself (download managers
         // can take it over; completion can't be tracked), 'script' lets the script download and track it.
         downloadMethod: 'browser',
+        // Size of one part, in MB, and the most parts fetched at the same time (it starts lower and adapts to the speed).
+        // What the 🔗 buttons do: 'open' the mod page on the mirror site, or 'copy' its link.
+        linkAction: 'open',
+        // Show the 🔗 buttons and "Copy links" (off by default).
+        showLinkButtons: false,
+        // Fetch several parts of a file at the same time (off: one part after another).
+        multipartDownloads: false,
+        chunkSizeMB: 8,
+        maxParallelParts: 6,
         // Stored parts of an interrupted download are deleted this many minutes after their last new part.
         partialMaxAgeMinutes: 15,
         // Cap for everything stored from interrupted downloads; the oldest download is cleared first.
@@ -285,11 +303,11 @@
         return !!(entry && entry.verified);
     }
 
-    function recordDownload(id, title, file, how, provider) {
+    function recordDownload(id, title, file, how, provider, bytes) {
         const history = getHistory();
         history[id] = {
             title: title, file: file || '', time: Date.now(), verified: true,
-            how: how || 'download', provider: provider || ''
+            how: how || 'download', provider: provider || '', bytes: bytes || 0
         };
         GM_setValue(HISTORY_KEY, history);
     }
@@ -341,7 +359,12 @@
             batchPause: s.batchPause === undefined ? DEFAULT_BATCH_PAUSE_S : Math.max(0, Number(s.batchPause) || 0),
             autoOpenTabs: s.autoOpenTabs === undefined ? CONFIG.autoOpenTabs : !!s.autoOpenTabs,
             iframeCheck: s.iframeCheck === undefined ? CONFIG.iframeCheck : !!s.iframeCheck,
-            downloadMethod: s.downloadMethod === 'script' || s.downloadMethod === 'browser' ? s.downloadMethod : CONFIG.downloadMethod,
+            downloadMethod: ['chunked', 'script', 'browser'].includes(s.downloadMethod) ? s.downloadMethod : CONFIG.downloadMethod,
+            linkAction: s.linkAction === 'copy' || s.linkAction === 'open' ? s.linkAction : CONFIG.linkAction,
+            showLinkButtons: s.showLinkButtons === undefined ? CONFIG.showLinkButtons : !!s.showLinkButtons,
+            multipartDownloads: s.multipartDownloads === undefined ? CONFIG.multipartDownloads : !!s.multipartDownloads,
+            chunkSizeMB: clamp(Number(s.chunkSizeMB) || CONFIG.chunkSizeMB, 1, 64),
+            maxParallelParts: clamp(parseInt(s.maxParallelParts, 10) || CONFIG.maxParallelParts, 1, 16),
             partialMaxAgeMinutes: Number(s.partialMaxAgeMinutes) > 0 ? Number(s.partialMaxAgeMinutes) : CONFIG.partialMaxAgeMinutes,
             chunkStorageMaxGB: Number(s.chunkStorageMaxGB) > 0 ? Number(s.chunkStorageMaxGB) : CONFIG.chunkStorageMaxGB
         };
@@ -354,6 +377,7 @@
             Object.assign(s, partial);
             GM_setValue(SETTINGS_KEY, s);
         } catch (e) { /* ignore */ }
+        try { document.dispatchEvent(new Event('mirror-settings')); } catch (e) { /* ignore */ }
     }
 
     // ---------------------------------------------------------------
@@ -367,8 +391,9 @@
     //    that one mod.
     // ---------------------------------------------------------------
 
-    function createGate() {
+    function createGate(gap) {
         return {
+            gap: gap || MIN_REQUEST_GAP_MS,
             blockedUntil: 0,
             lastStart: 0,
 
@@ -382,7 +407,7 @@
                 for (;;) {
                     if (shouldAbort && shouldAbort()) throw makeError('Cancelled', { cancelled: true });
                     const now = Date.now();
-                    const earliest = Math.max(this.blockedUntil, this.lastStart + MIN_REQUEST_GAP_MS);
+                    const earliest = Math.max(this.blockedUntil, this.lastStart + this.gap);
                     if (now >= earliest) {
                         this.lastStart = now;
                         return;
@@ -526,9 +551,19 @@
 
     const verifier = {
         blocked: new Map(),     // host -> { host, url, since }
+        dismissed: new Set(),   // hosts whose check was dismissed this visit (never stored)
         listeners: new Set(),
 
+        // "Dismiss": stop asking about this site for this page visit; its pages are opened for you instead
+        dismiss(host) {
+            this.dismissed.add(host);
+            this.blocked.delete(host);
+            this.emit();
+        },
+        isDismissed(hosts) { return hosts.some((h) => this.dismissed.has(h)); },
+
         block(host, url) {
+            if (this.dismissed.has(host)) return;
             if (!this.blocked.has(host)) this.blocked.set(host, { host: host, url: url, since: Date.now() });
             this.emit();
         },
@@ -536,6 +571,7 @@
             if (this.blocked.delete(host)) this.emit();
         },
         get(host) {
+            if (this.dismissed.has(host)) return null;
             const e = this.blocked.get(host);
             if (e && Date.now() - e.since > BLOCK_TTL_MS) {
                 this.blocked.delete(host);
@@ -583,14 +619,183 @@
         }, extra || {});
     }
 
+    // Some browsers don't hand the clearance cookie to the userscript manager's requests (cookie
+    // partitioning). Where GM_cookie exists, the cookie is read and sent along explicitly.
+    function storedBridgeCookie(url) {
+        try {
+            const c = GM_getValue('bridge:cookie:' + hostOf(url), null);
+            return c && c.cookie && Date.now() - c.t < 6 * 3600 * 1000 ? c.cookie : '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    let gmCookieBroken = false;      // GM_cookie.list never answered: stop asking
+    const cookieCache = new Map();   // host -> { t, value }
+    async function clearanceCookie(url) {
+        try {
+            if (gmCookieBroken || typeof GM_cookie === 'undefined' || !GM_cookie || !GM_cookie.list) return storedBridgeCookie(url);
+            const hit = cookieCache.get(hostOf(url));
+            if (hit && Date.now() - hit.t < 60000) return hit.value || storedBridgeCookie(url);
+            let answered = false;
+            const list = await new Promise((resolve) => {
+                const t = setTimeout(() => resolve([]), 1000);
+                try {
+                    GM_cookie.list({ url: url }, (c, err) => { answered = true; clearTimeout(t); resolve(err ? [] : (c || [])); });
+                } catch (e) { clearTimeout(t); resolve([]); }
+            });
+            if (!answered) gmCookieBroken = true;
+            const value = list.filter((c) => /^(cf_clearance|__cf_bm|cf_chl)/.test(c.name)).map((c) => `${c.name}=${c.value}`).join('; ');
+            cookieCache.set(hostOf(url), { t: Date.now(), value: value });
+            return value || storedBridgeCookie(url);
+        } catch (e) {
+            return storedBridgeCookie(url);
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Bridge: the script also runs inside a tab open on the mirror site (see startBridgeWorker).
+    // That copy makes requests from within the site's own page, so the site's cookies (the passed
+    // human check included) are used no matter what the browser does with the manager's requests.
+    // The two copies talk through GM_setValue / GM_addValueChangeListener.
+    // ---------------------------------------------------------------
+
+    const BRIDGE_HOSTS = ['skymods.io', 'beta.skymods.io', 'modsbase.com'];
+    const BRIDGE_STALE_MS = 6000;
+
+    function bridgeAlive(host) {
+        try {
+            return Date.now() - Number(GM_getValue('bridge:alive:' + host, 0)) < BRIDGE_STALE_MS;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    const bridgeQueues = new Map();
+    const bridgeLastUse = {};
+
+    // One job at a time per site; resolves like a GM_xmlhttpRequest answer
+    function bridgeRequest(opts) {
+        const host = hostOf(opts.url);
+        bridgeLastUse[host] = Date.now();
+        const prev = bridgeQueues.get(host) || Promise.resolve();
+        const run = prev.catch(() => {}).then(() => new Promise((resolve, reject) => {
+            const id = Date.now() + '-' + Math.random().toString(36).slice(2);
+            let done = false, listener = null;
+            const finish = (fn) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                try { if (listener !== null) GM_removeValueChangeListener(listener); } catch (e) { /* ignore */ }
+                try { GM_deleteValue('bridge:res:' + id); } catch (e) { /* ignore */ }
+                fn();
+            };
+            const timer = setTimeout(() => finish(() => reject(makeError(`The open ${host} tab did not answer`, { retryable: true }))), 20000);
+            listener = GM_addValueChangeListener('bridge:res:' + id, (name, oldV, v) => {
+                if (!v) return;
+                finish(() => (v.error ? reject(makeError('Bridge tab: ' + v.error, { retryable: true })) : resolve(v)));
+            });
+            GM_setValue('bridge:job:' + host, { id: id, host: host, method: opts.method || 'GET', url: opts.url, headers: opts.headers || {}, data: opts.data });
+        }));
+        bridgeQueues.set(host, run.catch(() => {}));
+        return run;
+    }
+
+    // Runs inside a tab on a mirror site: answers the main page's jobs with fetch() from this page
+    function startBridgeWorker() {
+        const host = location.hostname;
+        const onChallenge = () => /just a moment/i.test(document.title || '') || !!document.querySelector('#challenge-form, .cf-turnstile, #cf-challenge-running');
+        const beat = () => { if (!onChallenge()) GM_setValue('bridge:alive:' + host, Date.now()); };
+        const badge = el('div', 'position:fixed;right:10px;bottom:10px;z-index:2147483647;background:#1b2838;color:#c7d5e0;border:1px solid #2a475e;border-radius:4px;padding:4px 8px;font:11px sans-serif;opacity:0.85;');
+        badge.textContent = '✓ Mirror Downloader: check passed. You can minimize this window, or close it and press "Check again".';
+        // The note is only for windows the script opened itself (named like that), and not on ModsBase
+        const ours = /^mirror_bridge_/.test(window.name || '');
+        const wantBadge = ours && window === window.top && host !== 'modsbase.com';
+        const showBadge = () => { if (wantBadge && document.body && !badge.parentNode) document.body.appendChild(badge); };
+        // Once the check is passed here, hand the clearance cookie to the main page: then this tab can close
+        let lastCookie = '', lastPub = 0;
+        const publishCookie = () => {
+            if (onChallenge() || typeof GM_cookie === 'undefined' || !GM_cookie || !GM_cookie.list) return;
+            if (Date.now() - lastPub < 5000) return;
+            lastPub = Date.now();
+            try {
+                GM_cookie.list({ url: location.href }, (list, err) => {
+                    if (err || !list) return;
+                    const ck = list.filter((c) => /^(cf_clearance|__cf_bm|cf_chl)/.test(c.name)).map((c) => `${c.name}=${c.value}`).join('; ');
+                    if (ck && ck !== lastCookie) {
+                        lastCookie = ck;
+                        GM_setValue('bridge:cookie:' + host, { cookie: ck, t: Date.now() });
+                    }
+                });
+            } catch (e) { /* no GM_cookie */ }
+        };
+        // On the check page: scroll the box to click into the middle of the (small) window
+        let centered = null;
+        const centerChallenge = () => {
+            const box = document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, #challenge-stage');
+            if (!box || box === centered) return;
+            centered = box;
+            try { box.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) { /* ignore */ }
+        };
+        const tick = () => { beat(); if (onChallenge()) centerChallenge(); else centered = null; publishCookie(); showBadge(); badge.style.display = onChallenge() ? 'none' : 'block'; };
+        tick();
+        setInterval(tick, 2000);
+        // A window the script opened closes itself once no Steam page is asking for it any more (tab closed, asleep...)
+        if (ours) {
+            const born = Date.now();
+            setInterval(() => {
+                let last = 0;
+                try { last = Number(GM_getValue('mirror:client', 0)); } catch (e) { /* ignore */ }
+                if (Date.now() - Math.max(last, born) > 180000) { try { window.close(); } catch (e) { /* ignore */ } }
+            }, 10000);
+        }
+        window.addEventListener('beforeunload', () => { try { GM_setValue('bridge:alive:' + host, 0); } catch (e) { /* ignore */ } });
+        GM_addValueChangeListener('bridge:job:' + host, async (name, oldV, job, remote) => {
+            if (!remote || !job || job.host !== host) return;
+            let res;
+            try {
+                const headers = {};
+                Object.keys(job.headers || {}).forEach((k) => { if (/^(accept|content-type)$/i.test(k)) headers[k] = job.headers[k]; });
+                const r = await fetch(job.url, { method: job.method || 'GET', headers: headers, body: job.data, credentials: 'include', redirect: 'follow' });
+                const text = await r.text();
+                const hs = [];
+                r.headers.forEach((v, k) => hs.push(`${k}: ${v}`));
+                res = { status: r.status, responseText: text, responseHeaders: hs.join('\r\n'), finalUrl: r.url };
+            } catch (e) {
+                res = { error: String((e && e.message) || e) };
+            }
+            GM_setValue('bridge:res:' + job.id, res);
+        });
+    }
+
     // A request to a site that may be behind a bot check. `pageUrl` is what the
     // "check" button should open for this request.
-    async function siteRequest(opts, pageUrl) {
+    // One request at a time per site (the next starts when the previous has answered, plus the usual
+    // spacing): bursts of simultaneous requests are what makes sites ask for a human check
+    const hostChains = new Map();
+    function siteRequest(opts, pageUrl) {
+        if (!CONFIG.oneRequestAtATime) return siteRequestNow(opts, pageUrl);
         const host = hostOf(opts.url);
+        const prev = hostChains.get(host) || Promise.resolve();
+        const run = prev.catch(() => {}).then(() => siteRequestNow(Object.assign({ timeout: 25000 }, opts), pageUrl));
+        hostChains.set(host, run.catch(() => {}));
+        return run;
+    }
+
+    async function siteRequestNow(opts, pageUrl) {
+        const host = hostOf(opts.url);
+        // A tab open on the site: ask it (its cookies are the ones that count)
+        if (bridgeAlive(host) && BRIDGE_HOSTS.includes(host)) {
+            verifier.clear(host);
+            const br = await bridgeRequest(opts);
+            if (!looksLikeChallenge(br)) return br;
+        }
         const known = verifier.get(host);
         if (known) throw needsVerifyError(host, known.url);
 
         const full = Object.assign({}, opts, { headers: browserHeaders(opts.url, opts.headers), anonymous: false });
+        const ck = await clearanceCookie(opts.url);
+        if (ck) full.cookie = ck;
         const r = await gmRequest(full);
         if (looksLikeChallenge(r)) {
             const url = pageUrl || opts.url;
@@ -603,7 +808,10 @@
     // True when the site answers a plain page request without a challenge.
     async function probeHost(url) {
         try {
-            const r = await gmRequest({ method: 'GET', url: url, headers: browserHeaders(url), anonymous: false, timeout: 20000 });
+            const req = { method: 'GET', url: url, headers: browserHeaders(url), anonymous: false, timeout: 20000 };
+            const ck = await clearanceCookie(url);
+            if (ck) req.cookie = ck;
+            const r = await gmRequest(req);
             return !looksLikeChallenge(r);
         } catch (e) {
             return false;
@@ -612,20 +820,33 @@
 
     // A window or tab (or in-page frame) the user can pass the check in.
     // Handle: { close(), alive() }
-    function openCheckWindow(url, active) {
-        if (active) {
-            try {
-                const w = window.open(url, 'mirror_check', 'popup=yes,width=520,height=680,left=' +
-                    Math.max(0, Math.round(screen.width / 2 - 260)) + ',top=80');
-                if (w) return { trackable: true, close() { try { w.close(); } catch (e) { /* ignore */ } }, alive() { return !w.closed; } };
-            } catch (e) { /* blocked: fall back to a tab */ }
-        }
+    // Popup first (same-name popups are reused, so later pages load in the same window); a tab only when
+    // popups are blocked. `active` false keeps it in the background; front() brings it forward when you
+    // have to interact. Handle: { trackable, popup, close(), alive(), front() }
+    function openCheckWindow(url, active, name) {
+        try {
+            // Quiet: as small as the browser allows, in a corner. Active: a normal window in the middle.
+            const features = active
+                ? 'popup=yes,width=420,height=560,left=' + Math.max(0, Math.round((screen.width - 420) / 2)) + ',top=' + Math.max(0, Math.round((screen.height - 560) / 2))
+                : 'popup=yes,width=100,height=100,left=' + Math.max(0, screen.width - 110) + ',top=' + Math.max(0, screen.height - 160);
+            const w = window.open(url, name || 'mirror_check', features);
+            if (w) {
+                if (!active) { try { w.blur(); window.focus(); } catch (e) { /* ignore */ } }
+                return {
+                    trackable: true, popup: true, big: !!active,
+                    close() { try { w.close(); } catch (e) { /* ignore */ } },
+                    alive() { return !w.closed; },
+                    front() { try { w.focus(); } catch (e) { /* ignore */ } }
+                };
+            }
+        } catch (e) { /* blocked: fall back to a tab */ }
         try {
             const tab = GM_openInTab(url, { active: !!active, insert: true, setParent: true });
             return {
-                trackable: !!tab && typeof tab.closed !== 'undefined',
+                trackable: !!tab && typeof tab.closed !== 'undefined', popup: false, big: !!active,
                 close() { try { tab.close(); } catch (e) { /* ignore */ } },
-                alive() { return !tab || typeof tab.closed === 'undefined' ? true : !tab.closed; }
+                alive() { return !tab || typeof tab.closed === 'undefined' ? true : !tab.closed; },
+                front() { /* a tab can't be brought forward; the caller reopens it active */ }
             };
         } catch (e) {
             return null;
@@ -633,7 +854,9 @@
     }
 
     // Only works when the site doesn't forbid being framed (Cloudflare challenge pages usually do).
-    async function openCheckFrame(url) {
+    // The copy of the script inside the frame acts as the bridge (it runs on the site, in the frame). Starts
+    // off-screen so nothing gets in the way; front() slides it into view for the person to interact.
+    async function openCheckFrame(url, visible) {
         let r;
         try {
             r = await gmRequest({ method: 'GET', url: url, headers: browserHeaders(url), anonymous: false, timeout: 20000 });
@@ -644,7 +867,9 @@
         const csp = headerValue(r.responseHeaders, 'content-security-policy');
         if (/deny|sameorigin/i.test(xfo) || /frame-ancestors\s+('none'|'self')/i.test(csp)) return null;
 
-        const box = el('div', 'position:fixed;right:16px;bottom:16px;z-index:99999;width:400px;max-width:calc(100vw - 32px);background:#1b2838;border:1px solid #2a475e;border-radius:4px;box-shadow:0 4px 18px rgba(0,0,0,.6);');
+        const SHOWN = 'position:fixed;right:16px;bottom:16px;z-index:99999;width:400px;max-width:calc(100vw - 32px);background:#1b2838;border:1px solid #2a475e;border-radius:4px;box-shadow:0 4px 18px rgba(0,0,0,.6);';
+        const HIDDEN = 'position:fixed;left:-10000px;top:0;width:400px;background:#1b2838;';
+        const box = el('div', visible ? SHOWN : HIDDEN);
         const bar = el('div', 'display:flex;justify-content:space-between;align-items:center;padding:3px 8px;font-size:11px;color:#c7d5e0;', `Human check: ${hostOf(url)}`);
         const closeBtn = smallButton('✕');
         bar.appendChild(closeBtn);
@@ -656,44 +881,137 @@
         document.body.appendChild(box);
         let open = true;
         closeBtn.onclick = () => { open = false; box.remove(); };
-        return { trackable: true, close() { open = false; box.remove(); }, alive() { return open; } };
+        return {
+            trackable: true, popup: false, frame: true,
+            close() { open = false; box.remove(); },
+            alive() { return open; },
+            front() { box.style.cssText = SHOWN; }
+        };
     }
 
+    const INSTANCE = Math.random().toString(36).slice(2); // this page, among possibly several Steam tabs
     const verifyRuns = new Map();
+    const verifyWins = new Map();   // host -> the window of a running check
+    const bridgeWins = new Map();   // host -> window kept open because the bridge is all that works
+
+    // The site's front page: the check applies to the whole site, no need to sit on one mod's page
+    function siteRoot(url) {
+        try { return new URL(url).origin + '/'; } catch (e) { return url; }
+    }
+
+    // Bring a check window forward; a background tab can't be, so it is reopened active
+    function bringToFront(host, url, win) {
+        if (win.frame || win.big) { win.front(); return win; }
+        // the quiet one hangs: close it and open the visible one for the person
+        win.close();
+        const nw = openCheckWindow(siteRoot(url), true, 'mirror_bridge_' + host) || win;
+        verifyWins.set(host, nw);
+        return nw;
+    }
 
     // Checks whether the site lets us through, and if not, gets the human check passed.
-    // mode 'silent': a background tab for a few seconds (browsers often pass the check by themselves).
-    // mode 'user':   an active small window (or frame / tab); closes itself once the check is passed.
-    // Resolves true once the site lets requests through.
+    // Quietly first: a background popup (or tab) that browsers often pass by themselves; if that doesn't do
+    // it within a few seconds the same window comes to the front for you. It closes by itself once plain
+    // requests work (the cookie is handed over by the copy of the script running in it); it stays only while
+    // the bridge is all that works, and is closed when it has been idle for a while.
+    // mode 'user' (the Check button) fronts the window right away. Resolves true once requests get through.
     function runVerify(entry, mode) {
-        if (verifyRuns.has(entry.host)) return verifyRuns.get(entry.host);
+        const host = entry.host;
+        if (verifyRuns.has(host)) {
+            const w = verifyWins.get(host);
+            if (mode === 'user' && w) verifyWins.set(host, bringToFront(host, entry.url, w));
+            return verifyRuns.get(host);
+        }
         const run = (async () => {
             if (await probeHost(entry.url)) {
-                verifier.clear(entry.host);
+                verifier.clear(host);
                 return true;
             }
+            // A window on that site is already open (maybe from another Steam tab): it serves everyone
+            if (bridgeAlive(host)) {
+                await sleep(1500);
+                verifier.clear(host);
+                return true;
+            }
+            // Another Steam tab is already getting this check passed: wait for it instead of opening a second window
+            const lockKey = 'verify:lock:' + host;
+            const heldByOther = () => {
+                try {
+                    const l = GM_getValue(lockKey, null);
+                    return l && l.owner !== INSTANCE && Date.now() - l.t < 15000;
+                } catch (e) { return false; }
+            };
+            const waitUntil = Date.now() + 5 * 60 * 1000;
+            while (heldByOther() && Date.now() < waitUntil) {
+                await sleep(2500);
+                if (await probeHost(entry.url) || bridgeAlive(host)) { verifier.clear(host); return true; }
+            }
+            const touchLock = () => { try { GM_setValue(lockKey, { owner: INSTANCE, t: Date.now() }); } catch (e) { /* ignore */ } };
+            touchLock();
+            // An in-page frame first (when the site allows framing), else a popup; both start out of the way
             let win = null;
-            if (mode === 'user' && loadSettings().iframeCheck) win = await openCheckFrame(entry.url);
-            if (!win) win = openCheckWindow(entry.url, mode === 'user');
+            if (loadSettings().iframeCheck) win = await openCheckFrame(entry.url, mode === 'user');
+            if (!win) win = openCheckWindow(siteRoot(entry.url), mode === 'user', 'mirror_bridge_' + host);
             if (!win) return false;
+            verifyWins.set(host, win);
 
-            const limit = Date.now() + (mode === 'silent' ? 12000 : 5 * 60 * 1000);
-            let solved = false;
+            const start = Date.now();
+            const limit = start + 5 * 60 * 1000;
+            let fronted = mode === 'user';
+            let frontedAt = fronted ? start : 0;
+            let solved = false, keepOpen = false;
             while (Date.now() < limit) {
                 await sleep(2500);
+                touchLock();
+                win = verifyWins.get(host) || win;
                 if (await probeHost(entry.url)) { solved = true; break; }
-                if (mode === 'user' && !win.alive()) {
-                    solved = await probeHost(entry.url);
+                // the script's copy inside that window is running: give it a moment to hand over the cookie,
+                // then close the window once plain requests work; keep it only when the bridge is all that works
+                if (bridgeAlive(host)) {
+                    await sleep(3000);
+                    if (!(await probeHost(entry.url))) keepOpen = true;
+                    solved = true;
                     break;
                 }
+                if (!win.alive()) { solved = await probeHost(entry.url); break; }
+                if (!fronted && Date.now() - start > 12000) { // quiet attempt didn't work: the person has to do it
+                    fronted = true;
+                    frontedAt = Date.now();
+                    win = bringToFront(host, entry.url, win);
+                }
+                // the frame didn't get anywhere even in view: a real window may behave better
+                if (win.frame && fronted && Date.now() - frontedAt > 45000) {
+                    win.close();
+                    win = openCheckWindow(siteRoot(entry.url), true, 'mirror_bridge_' + host) || win;
+                    verifyWins.set(host, win);
+                    frontedAt = Date.now() + 10 * 60 * 1000;
+                }
             }
-            win.close();
-            if (solved) verifier.clear(entry.host);
+            verifyWins.delete(host);
+            try { GM_deleteValue(lockKey); } catch (e) { /* ignore */ }
+            if (keepOpen) { bridgeWins.set(host, win); bridgeLastUse[host] = Date.now(); }
+            else win.close();
+            if (solved) verifier.clear(host);
             return solved;
         })();
-        verifyRuns.set(entry.host, run);
-        run.then(() => verifyRuns.delete(entry.host), () => verifyRuns.delete(entry.host));
+        verifyRuns.set(host, run);
+        run.then(() => verifyRuns.delete(host), () => verifyRuns.delete(host));
         return run;
+    }
+
+    // Windows kept for the bridge close once nothing has used them for a while
+    setInterval(() => {
+        bridgeWins.forEach((w, host) => {
+            if (!w.alive()) bridgeWins.delete(host);
+            else if (Date.now() - (bridgeLastUse[host] || 0) > 90000) { w.close(); bridgeWins.delete(host); }
+        });
+    }, 10000);
+
+    // The window pages are opened in for you; one window is reused and closed when the run is over
+    let pageWin = null;
+    function closePageWindow() {
+        if (pageWin && pageWin.alive()) pageWin.close();
+        pageWin = null;
     }
 
     // ---------------------------------------------------------------
@@ -824,18 +1142,27 @@
     let skymodsBaseCache = { t: 0, base: '' };
 
     // Main site if it answers properly, else the beta site.
+    let skymodsBaseProbe = null; // the probe in flight: every mod waits for the same one
     async function skymodsBases() {
         const beta = SKYMODS_BASES[1];
         if (skymodsBaseCache.base && Date.now() - skymodsBaseCache.t < 10 * 60 * 1000) {
             return skymodsBaseCache.base === beta ? [beta] : [skymodsBaseCache.base, beta];
         }
-        let base = beta;
-        try {
-            const url = SKYMODS_BASES[0] + '/search?q=0';
-            const r = await gmRequest({ method: 'GET', url: url, headers: browserHeaders(url), anonymous: false, timeout: 15000 });
-            if (r.status >= 200 && r.status < 400 && !looksLikeChallenge(r) && /skymods/i.test(r.responseText || '')) base = SKYMODS_BASES[0];
-        } catch (e) { /* main site is down */ }
-        skymodsBaseCache = { t: Date.now(), base: base };
+        if (!skymodsBaseProbe) {
+            skymodsBaseProbe = (async () => {
+                let base = beta;
+                try {
+                    const url = SKYMODS_BASES[0] + '/search?q=0';
+                    const opts = { method: 'GET', url: url, headers: browserHeaders(url), anonymous: false, timeout: 15000 };
+                    const r = bridgeAlive(hostOf(url)) ? await bridgeRequest(opts) : await gmRequest(opts);
+                    if (r.status >= 200 && r.status < 400 && !looksLikeChallenge(r) && /skymods/i.test(r.responseText || '')) base = SKYMODS_BASES[0];
+                } catch (e) { /* main site is down */ }
+                skymodsBaseCache = { t: Date.now(), base: base };
+                return base;
+            })();
+            skymodsBaseProbe.then(() => { skymodsBaseProbe = null; }, () => { skymodsBaseProbe = null; });
+        }
+        const base = await skymodsBaseProbe;
         return base === beta ? [beta] : [base, beta];
     }
 
@@ -1126,11 +1453,16 @@
     //   getLink(item) - resolves {url, assumeFile?}
     // ---------------------------------------------------------------
 
+    const inFallback = (provider) => !!(provider.hosts && verifier.isDismissed(provider.hosts));
+
     const PROVIDERS = {
         skymods: {
             id: 'skymods',
             name: 'SkyMods',
             home: 'https://skymods.io/',
+            // After "Dismiss" on a human check of one of these sites, its pages are opened for you instead
+            hosts: ['skymods.io', 'beta.skymods.io', 'modsbase.com'],
+            fallbackPage: (item) => `https://beta.skymods.io/search?q=${item.id}`,
             gate: createGate(),
             check: async (item) => {
                 const info = await skymodsLocate(item);
@@ -1180,7 +1512,7 @@
             }
         });
         DEFAULT_PROVIDER_ORDER.forEach((id) => {
-            if (!seen.has(id)) prefs.push({ id: id, enabled: true });
+            if (!seen.has(id)) prefs.push({ id: id, enabled: id !== 'ggnetwork' }); // GGNetwork ships disabled
         });
         return prefs;
     }
@@ -1214,6 +1546,8 @@
             if (cached) {
                 r = cached.s === 'ok' ? { status: 'ok', message: '', page: provider.pageFor ? provider.pageFor(item) : (cached.m || provider.home) }
                                       : { status: cached.s, message: cached.m };
+            } else if (inFallback(provider)) {
+                r = { status: 'ok', message: 'unverified', unverified: true, page: provider.fallbackPage(item) };
             } else {
                 try {
                     const out = await withBackoff(() => provider.check(item),
@@ -1225,7 +1559,7 @@
                     else if (e && e.unavailable) r = { status: 'missing', message: e.message };
                     else r = { status: 'error', message: (e && e.message) || 'Check failed' };
                 }
-                if (r.status === 'ok' || r.status === 'missing') {
+                if (!r.unverified && (r.status === 'ok' || r.status === 'missing')) {
                     cacheProviderAvail(item.id, provider.id, r.status, r.status === 'ok' ? r.page : r.message);
                 }
             }
@@ -1242,11 +1576,20 @@
         return { status: 'missing', message: message, by: by };
     }
 
+    // Never let one check hold up the rest
+    function withDeadline(promise, ms, message) {
+        let timer;
+        const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(makeError(message || 'The check took too long', { retryable: true })), ms); });
+        return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+    }
+
     // Runs `action(provider)` against each enabled source in priority order and returns the
     // first success. A source that fails (after its own retries) hands over to the next one.
     // ctx: shouldAbort, onRetry, onProvider(provider), onProviderResult(provider, status, message)
     async function tryProviders(item, ctx, action, filter) {
-        const providers = getEnabledProviders().filter((p) => !filter || filter(p));
+        const all = getEnabledProviders().filter((p) => !filter || filter(p));
+        // sources whose human check was dismissed only open a page for you: they go last
+        const providers = all.filter((p) => !inFallback(p)).concat(all.filter(inFallback));
         if (!providers.length) {
             throw makeError('No download sources are enabled (see the ⚙ options)');
         }
@@ -1287,7 +1630,7 @@
     async function checkBundle(coll, opts) {
         const key = 'bundle:' + coll.id; // kept apart from the answers about single mods
         let failed = false;
-        for (const provider of getEnabledProviders().filter((p) => p.checkBundle)) {
+        for (const provider of getEnabledProviders().filter((p) => p.checkBundle && !inFallback(p))) {
             const cached = getProviderAvail(getAvailCache(), key, provider.id);
             if (cached && cached.s === 'missing') continue;
             try {
@@ -1510,7 +1853,8 @@
     // Resolves { how: 'closed' | 'released' | 'abort' | 'untracked' }.
     function openPageAndWait(url, ctx, active) {
         return new Promise((resolve, reject) => {
-            const win = openCheckWindow(url, active);
+            const win = openCheckWindow(url, active); // same-name popup: reused by the next page
+            if (win) pageWin = win;
             if (!win) {
                 reject(makeError('Could not open a window or tab'));
                 return;
@@ -1683,22 +2027,25 @@
     // One ranged request. Resolves { status, data (ArrayBuffer), headers }.
     function rangeRequest(url, from, to, hold) {
         return new Promise((resolve, reject) => {
-            hold.req = GM_xmlhttpRequest({
+            const done = () => { hold.reqs.delete(req); };
+            const req = GM_xmlhttpRequest({
                 method: 'GET',
                 url: url,
                 headers: { 'Range': `bytes=${from}-${to}` },
                 responseType: 'arraybuffer',
                 timeout: 180000,
                 anonymous: true, // signed links need no cookies
-                onload: (r) => resolve({ status: r.status, data: r.response, headers: r.responseHeaders || '' }),
-                onerror: () => reject(makeError('Network error while downloading', { retryable: true })),
-                ontimeout: () => reject(makeError('The download timed out', { retryable: true })),
-                onabort: () => reject(makeError('Cancelled', { cancelled: true }))
+                onload: (r) => { done(); resolve({ status: r.status, data: r.response, headers: r.responseHeaders || '' }); },
+                onerror: () => { done(); reject(makeError('Network error while downloading', { retryable: true })); },
+                ontimeout: () => { done(); reject(makeError('The download timed out', { retryable: true })); },
+                onabort: () => { done(); reject(makeError('Cancelled', { cancelled: true })); }
             });
+            if (req) hold.reqs.add(req);
         });
     }
 
     async function bufferedDownload(item, url, fileName, ctx) {
+        const st = loadSettings();
         let meta = null;
         try { meta = await partialGet(item.id); } catch (e) { /* no storage */ }
         try {
@@ -1707,80 +2054,192 @@
             throw makeError('Browser storage is not available for resumable downloads', { fallbackToTab: true });
         }
 
-        let offset = meta ? meta.received : 0;
+        const testCb = window.__MIRROR_CHUNK_BYTES || (window.__MIRROR_TEST__ && window.__MIRROR_TEST__.chunkBytes);
+        // The file is cut into equal parts (segments); a stored partial keeps the part size it started with
+        let cb = meta ? (meta.cb || testCb || BUFFER_CHUNK_BYTES) : (testCb || (st.multipartDownloads ? Math.round(st.chunkSizeMB * 1048576) : BUFFER_CHUNK_BYTES));
         let total = meta ? meta.total : 0;
-        let count = meta ? meta.chunks : 0;
+        const segs = new Set(meta ? (meta.segs || Array.from({ length: meta.chunks || 0 }, (_, i) => i)) : []);
+        let committed = new Set(segs);   // parts that are safely on disk (survive a crash)
         let backend = meta ? meta.backend : ((await opfsDir()) ? 'opfs' : 'idb');
         const created = meta ? meta.created : Date.now();
-        const chunkBytes = (window.__MIRROR_TEST__ && window.__MIRROR_TEST__.chunkBytes) || BUFFER_CHUNK_BYTES;
-        const hold = { req: null };
-        if (ctx.registerAbort) ctx.registerAbort(() => { try { hold.req && hold.req.abort(); } catch (e) { /* ignore */ } });
-        if (ctx.onProgress && total) ctx.onProgress(Math.round((offset / total) * 100));
+        const segLen = (i) => Math.min(cb, total - i * cb);
+        const sumSegs = (set) => { let n = 0; set.forEach((i) => { n += segLen(i); }); return n; };
+        let received = total ? sumSegs(segs) : 0;
 
-        while (!total || offset < total) {
-            if (ctx.shouldAbort && ctx.shouldAbort()) throw makeError('Cancelled', { cancelled: true });
-            const r = await rangeRequest(url, offset, offset + chunkBytes - 1, hold);
-            let data = r.data;
-            if (r.status === 206) {
-                const m = headerValue(r.headers, 'content-range').match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
-                if (!m || Number(m[1]) !== offset) {
-                    throw makeError('The server answered with the wrong part of the file', { retryable: true });
-                }
-                const t = m[3] === '*' ? 0 : Number(m[3]);
-                if (total && t && t !== total) {
-                    await partialDelete(item.id).catch(() => {});
-                    throw makeError('The file changed on the server; starting over', { retryable: true });
-                }
-                total = t || total;
-            } else if (r.status === 200) {
-                if (offset > 0) {
-                    await partialDelete(item.id).catch(() => {});
-                    throw makeError('The server does not support resuming; starting over', { retryable: true });
-                }
-                total = data.byteLength; // the server sent everything at once
-            } else if (r.status === 416 && total && offset >= total) {
-                break;
-            } else if (r.status === 403 || r.status === 401) {
-                throw makeError(`The download link was refused (HTTP ${r.status}); it probably expired`, { retryable: true });
-            } else if (r.status === 404 || r.status === 410) {
-                throw makeError(`The file is gone (HTTP ${r.status})`, { fallbackToTab: true });
-            } else {
-                throw httpError('Download', { status: r.status, responseHeaders: r.headers });
-            }
-            if (!data || !data.byteLength) throw makeError('The server sent an empty part', { retryable: true });
+        const hold = { reqs: new Set(), aborted: false };
+        const abortAll = () => { hold.aborted = true; hold.reqs.forEach((r) => { try { r.abort(); } catch (e) { /* ignore */ } }); };
+        if (ctx.registerAbort) ctx.registerAbort(abortAll);
+        const progress = () => { if (ctx.onProgress && total) ctx.onProgress(Math.min(100, Math.round((received / total) * 100))); };
+        progress();
 
-            offset += data.byteLength;
-            const newMeta = { key: String(item.id), title: item.title, fileName: fileName, total: total || offset, received: offset, chunks: count + 1, created: created, t: Date.now(), backend: backend };
-            const idx = count;
+        const metaNow = () => ({
+            key: String(item.id), title: item.title, fileName: fileName, total: total || received, received: received,
+            chunks: committed.size, segs: Array.from(committed).sort((x, y) => x - y), cb: cb,
+            created: created, t: Date.now(), backend: backend
+        });
+        const saveMeta = async () => {
+            const m = metaNow();
+            await idbRun('readwrite', (store) => { store.put(m); });
+            item.partial = m;
+        };
+
+        // Writes go one at a time through one writer (several writers on one file would overwrite each other)
+        let writer = null, wrote = false, pendingBytes = 0, queue = Promise.resolve();
+        const CHECKPOINT_BYTES = 256 * 1048576;
+        const closeWriter = async () => {
+            if (!writer) return;
+            const w = writer;
+            writer = null;
+            await w.close();
+            committed = new Set(segs);
+            pendingBytes = 0;
+        };
+        const writeSeg = async (i, data) => {
             const size = data.byteLength;
             if (!(await makeRoom(item.id, size))) {
-                await partialDelete(item.id).catch(() => {});
-                item.partial = null;
                 throw makeError('The file is bigger than the storage cap for parts; opening its page instead', { fallbackToTab: true });
             }
             if (backend === 'opfs') {
                 try {
-                    await opfsWrite(item.id, offset - size, data);
-                    await idbRun('readwrite', (m) => { m.put(newMeta); });
+                    if (!writer) {
+                        const dir = await opfsDir();
+                        const fh = await dir.getFileHandle(opfsName(item.id), { create: true });
+                        writer = await fh.createWritable({ keepExistingData: true });
+                    }
+                    await writer.seek(i * cb);
+                    await writer.write(data);
+                    wrote = true;
                 } catch (e) {
-                    if (count > 0) throw makeError('Could not write to the browser file storage: ' + e.message, { retryable: true });
+                    if (wrote || segs.size) throw makeError('Could not write to the browser file storage: ' + e.message, { retryable: true });
+                    writer = null;
                     backend = 'idb'; // storage refuses files: keep the parts as IndexedDB Blobs instead
-                    newMeta.backend = 'idb';
                 }
             }
             if (backend === 'idb') {
                 await idbRun('readwrite', (m, chunks) => {
                     let value = data;
-                    if (!window.__MIRROR_TEST__) { try { value = new Blob([data]); } catch (e) { /* keep the buffer */ } }
-                    chunks.put(value, chunkKey(item.id, idx));
-                    m.put(newMeta);
+                    if (!window.__MIRROR_TEST__ && !window.__MIRROR_CHUNK_BYTES) { try { value = new Blob([data]); } catch (e) { /* keep the buffer */ } }
+                    chunks.put(value, chunkKey(item.id, i));
                 });
             }
-            data = null; // let the part go; only stored copies remain
-            count++;
-            item.partial = newMeta;
-            if (ctx.onProgress && total) ctx.onProgress(Math.min(100, Math.round((offset / total) * 100)));
+            segs.add(i);
+            received += size;
+            if (backend === 'idb') committed.add(i);
+            else {
+                pendingBytes += size;
+                if (pendingBytes >= CHECKPOINT_BYTES) await closeWriter();
+            }
+            await saveMeta();
+        };
+        const storeSeg = (i, data) => {
+            const run = queue.then(() => writeSeg(i, data));
+            queue = run.catch(() => {});
+            return run;
+        };
+
+        // One part, checked against what the server says
+        const fetchSeg = async (i) => {
+            const from = i * cb;
+            const to = total ? Math.min(from + cb, total) - 1 : from + cb - 1;
+            const r = await rangeRequest(url, from, to, hold);
+            let data = r.data;
+            if (r.status === 206) {
+                const m = headerValue(r.headers, 'content-range').match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
+                if (!m || Number(m[1]) !== from) throw makeError('The server answered with the wrong part of the file', { retryable: true });
+                const t = m[3] === '*' ? 0 : Number(m[3]);
+                if (total && t && t !== total) {
+                    await partialDelete(item.id).catch(() => {});
+                    segs.clear(); committed.clear(); received = 0;
+                    throw makeError('The file changed on the server; starting over', { retryable: true, fatalForRun: true });
+                }
+                if (t) total = t;
+                if (!total) total = from + data.byteLength;
+            } else if (r.status === 200) {
+                if (from > 0) {
+                    await partialDelete(item.id).catch(() => {});
+                    segs.clear(); committed.clear(); received = 0;
+                    throw makeError('The server does not support resuming; starting over', { retryable: true, fatalForRun: true });
+                }
+                cb = total = data.byteLength; // the server sent everything at once
+            } else if (r.status === 403 || r.status === 401) {
+                throw makeError(`The download link was refused (HTTP ${r.status}); it probably expired`, { retryable: true });
+            } else if (r.status === 404 || r.status === 410) {
+                throw makeError(`The file is gone (HTTP ${r.status})`, { fallbackToTab: true, fatalForRun: true });
+            } else {
+                throw httpError('Download', { status: r.status, responseHeaders: r.headers });
+            }
+            if (!data || !data.byteLength) throw makeError('The server sent an empty part', { retryable: true });
+            return data;
+        };
+
+        // Speed adaption: start with a few parts at once, add one while that keeps paying off
+        const maxConc = st.multipartDownloads ? st.maxParallelParts : 1;
+        let conc = Math.min(3, maxConc);
+        let winStart = Date.now(), winBytes = 0, lastTp = 0, lastUp = false, settle = 0;
+        const tune = (bytes) => {
+            winBytes += bytes;
+            const dt = Date.now() - winStart;
+            if (dt < 2500) return;
+            const tp = winBytes / dt;
+            if (lastUp && lastTp && tp < lastTp * 1.05) { conc = Math.max(1, conc - 1); settle = 4; lastUp = false; }
+            else if (settle > 0) { settle--; lastUp = false; }
+            else if (conc < maxConc) { conc++; lastUp = true; }
+            else lastUp = false;
+            lastTp = tp; winStart = Date.now(); winBytes = 0;
+        };
+
+        const onePart = async (i) => {
+            let err;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+                if (hold.aborted || (ctx.shouldAbort && ctx.shouldAbort())) throw makeError('Cancelled', { cancelled: true });
+                try {
+                    const data = await fetchSeg(i);
+                    const size = data.byteLength;
+                    await storeSeg(i, data);
+                    tune(size);
+                    progress();
+                    return;
+                } catch (e) {
+                    err = e;
+                    if (e.cancelled || !e.retryable || e.fatalForRun) throw e;
+                    conc = Math.max(1, Math.floor(conc / 2)); // trouble: back off
+                    settle = 4; lastUp = false;
+                    await sleep(500 * attempt);
+                }
+            }
+            throw err;
+        };
+
+        let failure = null;
+        try {
+            if (!total) await onePart(0); // the first part tells the size and whether ranges work
+            const queueIdx = [];
+            for (let i = 0; i * cb < total; i++) if (!segs.has(i)) queueIdx.push(i);
+            await new Promise((resolve) => {
+                let active = 0;
+                const pump = () => {
+                    while (!failure && active < conc && queueIdx.length) {
+                        const i = queueIdx.shift();
+                        active++;
+                        onePart(i).then(() => { active--; pump(); }, (e) => { active--; failure = failure || e; pump(); });
+                    }
+                    if (active === 0) resolve();
+                };
+                pump();
+            });
+        } catch (e) {
+            failure = e;
         }
+        try { await queue; } catch (e) { /* reported by the part that wrote */ }
+        try { await closeWriter(); } catch (e) { failure = failure || makeError('Could not finish writing to the browser file storage: ' + e.message, { retryable: true }); }
+        if (!failure && !(total && segs.size * 1 >= Math.ceil(total / cb))) failure = makeError('The download ended early', { retryable: true });
+        if (failure) {
+            if (segs.size && !failure.fatalForRun) { try { await saveMeta(); } catch (e) { /* ignore */ } }
+            throw failure;
+        }
+        const count = Math.ceil(total / cb);
+        const offset = total;
+        item.lastBytes = total;
 
         // Everything is in: hand the stored file itself to the browser (no copy in memory)
         let blob;
@@ -1816,7 +2275,7 @@
         a.click();
         document.body.removeChild(a);
         // Finished: the chunks no longer count as a partial, and are cleared a few minutes later
-        const doneMeta = Object.assign({}, await partialGet(item.id), { key: String(item.id), done: true, t: Date.now(), backend: backend, total: offset, received: offset });
+        const doneMeta = Object.assign({}, metaNow(), { key: String(item.id), done: true, t: Date.now(), backend: backend, total: offset, received: offset });
         await idbRun('readwrite', (m) => { m.put(doneMeta); }).catch(() => {});
         item.partial = null;
         setTimeout(() => {
@@ -1864,6 +2323,8 @@
             return { kind: 'started', how: tab.how };
         };
 
+        if (inFallback(provider)) return openPage(provider.fallbackPage(item), true);
+
         let link;
         try {
             link = await provider.getLink(item);
@@ -1901,7 +2362,7 @@
 
             if (ctx.onPhase) ctx.onPhase('downloading');
 
-            if (!partial && !gmDownloadUnusable) {
+            if (!partial && !gmDownloadUnusable && loadSettings().downloadMethod === 'script') {
                 try {
                     await gmDownload(resolved.url, fileName, ctx);
                     return { kind: 'verified', file: fileName };
@@ -1921,7 +2382,7 @@
         }
 
         // Last resort: the page itself. Pages that ask you something go in front.
-        return openPage(link.assumeFile ? (link.pageUrl || link.url) : (resolved.url || link.url), resolved.kind === 'page');
+        return openPage(link.assumeFile ? (link.pageUrl || link.url) : (resolved.url || link.url), resolved.kind === 'page' || !!ctx.activeTab);
     }
 
     // ---------------------------------------------------------------
@@ -1973,13 +2434,43 @@
             'color:#fff;border:none;padding:0 7px;height:18px;font-size:11px;border-radius:2px;cursor:pointer;line-height:18px;flex:none;visibility:hidden;',
             '⬇');
         let mode = 'normal';
+        let shown = null; // an emoji showing the download's status instead of the arrow
+        let shownFlash = false;
+        const SHOWN_BG = 'rgba(255,255,255,0.08)', SHOWN_HOVER = 'rgba(255,255,255,0.18)';
         btn.setMode = (m) => {
             mode = m;
+            if (shown) return;
             btn.style.background = DL_PALETTE[mode][0];
             btn.title = mode === 'resume' ? 'Resume the stored partial download' : 'Download this mod';
         };
-        btn.onmouseover = () => { if (!btn.disabled) btn.style.background = DL_PALETTE[mode][1]; };
-        btn.onmouseout = () => { btn.style.background = DL_PALETTE[mode][0]; };
+        // setShown('💾', tip) shows a status; setShown(null) goes back to the arrow
+        btn.setShown = (icon, tip, flash) => {
+            shown = icon || null;
+            btn.textContent = '';
+            if (shown) {
+                if (flash) {
+                    // downloading: yellow like the percentage, and only the symbol flashes
+                    const sym = el('span', '', shown);
+                    sym.className = 'mirror-flash';
+                    btn.appendChild(sym);
+                    btn.style.background = DL_PALETTE.resume[0];
+                    btn.style.color = '#fff';
+                } else {
+                    btn.textContent = shown;
+                    btn.style.background = SHOWN_BG;
+                    btn.style.color = '#c7d5e0';
+                }
+                btn.title = tip || '';
+            } else {
+                btn.textContent = '⬇';
+                btn.style.color = '#fff';
+                btn.setMode(mode);
+                if (tip) btn.title += '\n' + tip;
+            }
+            shownFlash = !!(shown && flash);
+        };
+        btn.onmouseover = () => { if (!btn.disabled && !shownFlash) btn.style.background = shown ? SHOWN_HOVER : DL_PALETTE[mode][1]; };
+        btn.onmouseout = () => { if (!shownFlash) btn.style.background = shown ? SHOWN_BG : DL_PALETTE[mode][0]; };
         btn.setMode('normal');
         return btn;
     }
@@ -2088,36 +2579,56 @@
     // (small window, else a tab) and close it by itself once the check is passed.
     // node.runSilent() is meant for a click on the Mirror Downloads button: it tries a background
     // tab first, which often clears the check without bothering you.
-    function createVerifyBanner(onVerified) {
+    function createVerifyBanner(onVerified, isOpen) {
         const box = el('div', 'display:none;margin-top:6px;padding:6px 8px;background:#4a3210;border:1px solid #d9822b;border-radius:3px;font-size:12px;color:#ffd9a0;');
         const silentTried = new Set();
+        const stuck = new Set(); // sites where the check was passed but requests still aren't let through
 
         function render() {
             box.textContent = '';
             const list = verifier.list();
-            box.style.display = list.length ? 'block' : 'none';
+            // only shown while the Mirror Downloads section is unfolded
+            box.style.display = list.length && (!isOpen || isOpen()) ? 'block' : 'none';
             list.forEach((entry) => {
                 const row = el('div', 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:2px 0;');
                 row.appendChild(el('span', 'flex:1;min-width:220px;',
-                    `⚠ ${entry.host} is asking for a human check. Click the button, pass the check in the window that opens (it closes by itself).`));
+                    `⚠ ${entry.host} is asking for a human check. Click the button and pass the check in the window that opens. If it stays open afterwards, leave it: the script works through it.` +
+                    (stuck.has(entry.host) ? ' The check seems passed, but the script cannot use it (is the Mirror Downloader running in that window? it shows a small note at the bottom right) - or use Dismiss to get its pages opened for you instead.' : '')));
                 const btn = smallButton('Check again', 'primary');
                 btn.onclick = async () => {
                     setDisabled(btn, true);
                     btn.textContent = 'Checking...';
                     const ok = await runVerify(entry, 'user');
                     if (ok) onVerified(entry.host);
+                    else stuck.add(entry.host);
                     render();
                 };
                 row.appendChild(btn);
+                const dismiss = smallButton('Dismiss');
+                dismiss.title = 'Stop asking about this site until the page is reloaded; its pages are opened for you instead (not remembered)';
+                dismiss.onclick = () => {
+                    verifier.dismiss(entry.host);
+                    onVerified(entry.host); // checks run again, now answering "unverified" for this site
+                };
+                row.appendChild(dismiss);
                 box.appendChild(row);
             });
         }
 
+        // the check was passed in a tab where the bridge is running: nothing more to do
+        setInterval(() => {
+            verifier.list().forEach((e) => {
+                if (bridgeAlive(e.host)) { verifier.clear(e.host); onVerified(e.host); }
+            });
+        }, 2000);
+
+        box.render = render;
         box.runSilent = () => {
             verifier.list().forEach((entry) => {
                 if (silentTried.has(entry.host)) return;
                 silentTried.add(entry.host);
-                runVerify(entry, 'silent').then((ok) => { if (ok) onVerified(entry.host); }, () => {});
+                // quietly in the background first; the window comes to the front by itself if that isn't enough
+                runVerify(entry, 'auto').then((ok) => { if (ok) onVerified(entry.host); }, () => {});
             });
         };
 
@@ -2216,8 +2727,13 @@
     // ---------------------------------------------------------------
 
     const STATE_ICONS = {
-        pending: '•', fetching: '⏳', downloading: '⬇', waiting: '🔗',
-        started: '🟡', done: '✅', error: '❌', had: '💾', manual: '🖱'
+        pending: '•', waiting: '⏳', downloading: '⬇', complete: '💾', error: '❌', manual: '🖱'
+    };
+
+    const STATE_TIPS = {
+        waiting: 'Working on it. Click to stop.', downloading: 'Downloading. Click to stop (the parts so far are kept).',
+        complete: 'Downloaded. Click to clear this status.', error: 'Failed. Click to clear this status.',
+        manual: 'Needs a manual download. Click to clear this status.'
     };
 
     const AVAIL_BADGES = {
@@ -2229,16 +2745,51 @@
         error: { text: '?', color: COLORS.dim }
     };
 
+    const ALL_ITEMS = [];
+
+    function injectStyle() {
+        if (document.getElementById('mirror-dl-style')) return;
+        const st = document.createElement('style');
+        st.id = 'mirror-dl-style';
+        st.textContent = '@keyframes mirror-flash{0%{opacity:1}50%{opacity:0.15}}' +
+            '.mirror-flash{animation:mirror-flash 2s steps(1,end) infinite;}';
+        (document.head || document.documentElement).appendChild(st);
+    }
+
+    function fmtDateTime(ms) {
+        const d = new Date(ms);
+        const z = (n) => String(n).padStart(2, '0');
+        return `${z(d.getDate())}/${z(d.getMonth() + 1)}/${d.getFullYear()} at ${z(d.getHours())}:${z(d.getMinutes())}`;
+    }
+
+    function fmtPair(a, b) {
+        if (b >= 1073741824) return `${(a / 1073741824).toFixed(2)}/${(b / 1073741824).toFixed(2)} GB`;
+        return `${(a / 1048576).toFixed(1)}/${(b / 1048576).toFixed(1)} MB`;
+    }
+
+    // The details box starts at the ✓ column, so the lines inside sit under the check mark
+    function alignDetails(item) {
+        const d = item.detailEl, a = item.availEl;
+        if (!d || !a || !item.detailOpen || !d.getBoundingClientRect) return;
+        if (item.noAlign) { d.style.marginLeft = '0'; return; } // the single-item box keeps its own layout
+        d.style.marginLeft = '0';
+        const dx = a.getBoundingClientRect().left - d.getBoundingClientRect().left;
+        if (dx > 0) d.style.marginLeft = Math.round(dx + 6) + 'px';
+    }
+    window.addEventListener('resize', () => ALL_ITEMS.forEach(alignDetails));
+
     function makeItem(id, title) {
-        return {
+        const item = {
             id: id, title: title, url: itemUrl(id),
             selected: true, skipReason: '',
-            state: 'pending',  // pending | fetching | downloading | waiting | started | done | error | had | manual
+            state: 'pending',  // pending | waiting | downloading | complete | error | manual
             avail: 'unknown',  // unknown | checking | ok | missing | blocked | error (combined over all sources)
             availBy: {},       // per source: { [providerId]: {status, message, page} }
-            detailOpen: false, release: null, onRecheck: null, onPartial: null, partial: null, stateTip: '',
+            detailOpen: false, release: null, abort: null, aborts: [], cancelFlag: false, lastBytes: 0, onClear: null, onPaint: null, onRecheck: null, onPartial: null, partial: null, stateTip: '',
             rowEl: null, detailEl: null, selBox: null, stateEl: null, availEl: null, progEl: null, dlBtn: null, copyBtn: null
         };
+        ALL_ITEMS.push(item);
+        return item;
     }
 
     // Availability over all enabled sources: ok if any has it, missing only if all say no.
@@ -2278,8 +2829,15 @@
         return null;
     }
 
+    function openLink(url) {
+        // Same window rules as every other page the script opens (same size, centered, reused)
+        if (openCheckWindow(url, true, 'mirror_link')) return;
+        window.open(url, '_blank', 'noopener');
+    }
+
     async function copyMirrorLink(item, notify) {
         const page = mirrorPageFor(item);
+        if (loadSettings().linkAction === 'open') { openLink(page || item.url); return; }
         try {
             await copyText(page || item.url);
             notify.copy(page ? `Copied the mirror page of "${item.title}"`
@@ -2293,9 +2851,16 @@
     function paintProgress(item, pct) {
         item.availEl.textContent = pct + '%';
         item.availEl.style.color = COLORS.working;
+        if (item.detailOpen) renderDetails(item);
     }
-
+    // The ✓ column: the sources' badge, or the percentage kept of a stored partial download
     function restoreBadge(item) {
+        const pt = item.partial;
+        if (pt && pt.total && item.avail !== 'checking' && item.state !== 'complete') {
+            item.availEl.textContent = Math.min(99, Math.floor((pt.received / pt.total) * 100)) + '%';
+            item.availEl.style.color = COLORS.working;
+            return;
+        }
         const badge = AVAIL_BADGES[item.avail] || AVAIL_BADGES.unknown;
         item.availEl.textContent = badge.text;
         item.availEl.style.color = badge.color;
@@ -2306,6 +2871,7 @@
         const p = item.partial;
         if (item.dlBtn) {
             item.dlBtn.setMode(p ? 'resume' : 'normal');
+            if (item.detailOpen) renderDetails(item);
             item.dlBtn.style.visibility = (p || item.avail === 'ok') ? 'visible' : 'hidden';
         }
         if (item.onPartial) item.onPartial(p);
@@ -2320,8 +2886,10 @@
     }
 
     function paintState(item, state, tip) {
+        injectStyle();
         item.state = state;
         item.stateTip = tip;
+        item.stateEl.classList.toggle('mirror-flash', state === 'downloading');
         const stale = item.partial && (state === 'pending' || state === 'error' || state === 'manual');
         item.stateEl.textContent = stale ? '✕' : (STATE_ICONS[state] || '');
         item.stateEl.title = stale
@@ -2329,17 +2897,18 @@
               `It is removed by itself ${loadSettings().partialMaxAgeMinutes} min after its last part.` + (tip ? `\n${tip}` : '')
             : (tip || '');
         if (state !== 'downloading') restoreBadge(item);
-        const clickable = stale || state === 'done' || state === 'had' || state === 'waiting' || state === 'started';
+        const clickable = stale || state === 'complete' || state === 'waiting' || state === 'downloading' || state === 'error' || state === 'manual';
         item.stateEl.style.cursor = clickable ? 'pointer' : 'default';
-        if (state !== 'fetching' && state !== 'downloading' && state !== 'waiting') {
+        if (state !== 'downloading' && state !== 'waiting') {
             item.progEl.textContent = '';
             item.progEl.title = '';
         }
         let bg = 'transparent';
         if (state === 'error') bg = 'rgba(255, 107, 107, 0.12)';
-        else if (state === 'waiting' || state === 'started' || state === 'manual') bg = 'rgba(138, 120, 220, 0.15)';
-        else if (state === 'done' || state === 'had') bg = 'rgba(144, 238, 144, 0.08)';
+        else if (state === 'waiting' || state === 'manual') bg = 'rgba(138, 120, 220, 0.15)';
+        else if (state === 'complete') bg = 'rgba(144, 238, 144, 0.08)';
         item.rowEl.style.background = bg;
+        if (item.onPaint) item.onPaint();
     }
 
     // Details unfolded under a mod: where it was found, with links to its page on each source.
@@ -2348,15 +2917,55 @@
         d.textContent = '';
         d.style.display = item.detailOpen ? 'block' : 'none';
         if (!item.detailOpen) return;
+
+        // Top line: Recheck providers | what is stored/downloaded | clear
+        const top = el('div', 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-bottom:3px;margin-bottom:3px;border-bottom:1px solid #243447;');
+        if (item.onRecheck) {
+            const again = linkButton('Recheck providers');
+            again.onclick = () => item.onRecheck();
+            top.appendChild(again);
+        }
+        const p = item.partial;
+        const h = getHistory()[item.id];
+        let bits = null, color = '';
+        if (p && p.total && item.state !== 'complete') {
+            bits = [`${fmtPair(p.received, p.total)} downloaded`];
+            color = COLORS.working;
+        } else if (h && h.verified) {
+            bits = [];
+            if (h.bytes) bits.push(fmtBytes(h.bytes));
+            bits.push(`Downloaded on ${fmtDateTime(h.time)}`);
+            color = COLORS.ok;
+        }
+        if (bits) {
+            bits.forEach((t) => {
+                top.appendChild(el('span', 'color:#8aa4bd;', '|'));
+                top.appendChild(el('span', 'color:' + color + ';', t));
+            });
+            const clear = el('button', 'background:none;border:none;color:#8aa4bd;cursor:pointer;padding:0 3px;font-size:11px;', '✕');
+            clear.title = p && item.state !== 'complete' ? 'Delete the stored parts of this download' : 'Clear this download information';
+            clear.onclick = () => {
+                if (p && item.state !== 'complete') {
+                    partialDelete(item.id).catch(() => {}).then(() => { item.partial = null; paintPartial(item); });
+                } else {
+                    forgetDownload(item.id);
+                    if (item.onClear) item.onClear();
+                    renderDetails(item);
+                }
+            };
+            top.appendChild(clear);
+        }
+        d.appendChild(top);
+
         const enabled = getEnabledProviders();
         if (!enabled.length) d.appendChild(el('div', '', 'No download sources are enabled.'));
-        enabled.forEach((p) => {
-            const r = item.availBy[p.id];
+        enabled.forEach((pr) => {
+            const r = item.availBy[pr.id];
             const line = el('div', 'padding:1px 0;');
             if (r && r.status === 'ok') {
-                line.appendChild(el('span', 'color:' + COLORS.ok + ';', `✓ ${p.name}: `));
-                const a = el('a', 'color:#66c0f4;', 'open the mod page');
-                a.href = r.page || p.home;
+                line.appendChild(el('span', 'color:' + COLORS.ok + ';', `✓ ${pr.name}: `));
+                const a = el('a', 'color:#66c0f4;', r.unverified ? 'search its page (unverified)' : 'open the mod page');
+                a.href = r.page || (pr.pageFor ? pr.pageFor(item) : pr.home);
                 a.target = '_blank';
                 a.rel = 'noopener noreferrer';
                 line.appendChild(a);
@@ -2365,27 +2974,19 @@
                     : r.status === 'missing' ? 'does not have it'
                     : r.status === 'blocked' ? 'needs a human check' : 'could not be checked';
                 line.appendChild(el('span', 'color:' + COLORS.dim + ';',
-                    `✗ ${p.name}: ${label}${r && r.status !== 'ok' && r.message ? ` (${r.message})` : ''}`));
+                    `✗ ${pr.name}: ${label}${r && r.status !== 'ok' && r.message ? ` (${r.message})` : ''}`));
             }
             d.appendChild(line);
         });
-        if (item.onRecheck) {
-            const again = linkButton('Recheck this mod');
-            again.onclick = () => item.onRecheck();
-            d.appendChild(again);
-        }
+        alignDetails(item);
     }
 
     function paintAvail(item, status) {
         item.avail = status;
-        const badge = AVAIL_BADGES[status] || AVAIL_BADGES.unknown;
-        if (item.state !== 'downloading') {
-            item.availEl.textContent = badge.text;
-            item.availEl.style.color = badge.color;
-        }
+        if (item.state !== 'downloading') restoreBadge(item);
         item.availEl.style.cursor = status === 'checking' ? 'default' : 'pointer';
         item.availEl.title = status === 'checking' ? 'Checking sources...' : 'Click for details';
-        if (item.dlBtn) item.dlBtn.style.visibility = (status === 'ok' || item.partial) ? 'visible' : 'hidden';
+        if (item.dlBtn) item.dlBtn.style.visibility = (status === 'ok' || item.partial || item.state !== 'pending') ? 'visible' : 'hidden';
         item.copyBtn.style.visibility = status === 'ok' ? 'visible' : 'hidden';
         renderDetails(item);
     }
@@ -2409,7 +3010,9 @@
         let dlBtn = null;
         if (o.list) {
             dlBtn = rowDownloadButton();
-            dlBtn.onclick = () => o.onDownload();
+            // The button is also the status: pending -> download; anything else -> stop it / clear it
+            dlBtn.onclick = () => { if (item.state === 'pending') o.onDownload(); else o.onState(); };
+            stateEl.style.display = 'none';
         }
 
         const availEl = el('span', 'width:30px;text-align:center;flex:none;font-size:11px;');
@@ -2418,21 +3021,31 @@
             item.detailOpen = !item.detailOpen;
             renderDetails(item);
             if (o.onDetail) o.onDetail();
+            alignDetails(item);
         };
 
-        const titleLink = el('a', 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#c7d5e0;text-decoration:none;', item.title);
-        titleLink.href = item.url;
-        titleLink.target = '_blank';
-        titleLink.rel = 'noopener noreferrer';
+        const titleLink = el('span', 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#c7d5e0;', item.title);
         titleLink.title = item.title;
 
         const progEl = el('span', 'font-size:11px;min-width:30px;text-align:right;color:#ffa500;flex:none;');
-        const idEl = el('span', 'font-size:10px;opacity:0.45;flex:none;', item.id);
+        const idEl = el('a', 'font-size:10px;opacity:0.6;flex:none;color:#8aa4bd;text-decoration:none;margin-left:auto;', item.id);
+        idEl.href = item.url;
+        idEl.target = '_blank';
+        idEl.rel = 'noopener noreferrer';
+        idEl.title = 'Open this mod on Steam';
+        idEl.onmouseover = () => { idEl.style.opacity = '1'; idEl.style.textDecoration = 'underline'; };
+        idEl.onmouseout = () => { idEl.style.opacity = '0.6'; idEl.style.textDecoration = 'none'; };
 
         const copyBtn = el('button',
             'background:#3b6f99;color:#e6f2fb;border:none;padding:0 4px;height:16px;font-size:11px;border-radius:2px;cursor:pointer;line-height:16px;flex:none;visibility:hidden;',
             '🔗');
-        copyBtn.title = 'Copy the link to this mod\'s page on the mirror site';
+        const applyLinkSettings = () => {
+            const st = loadSettings();
+            copyBtn.style.display = st.showLinkButtons ? '' : 'none';
+            copyBtn.title = st.linkAction === 'open' ? 'Open this mod\'s page on the mirror site' : 'Copy the link to this mod\'s page on the mirror site';
+        };
+        applyLinkSettings();
+        document.addEventListener('mirror-settings', applyLinkSettings);
         copyBtn.onmouseover = () => { copyBtn.style.background = '#4d86b5'; };
         copyBtn.onmouseout = () => { copyBtn.style.background = '#3b6f99'; };
         copyBtn.onclick = () => o.onCopy();
@@ -2450,7 +3063,16 @@
             row.appendChild(selBox);
         }
 
-        const detail = el('div', 'display:none;padding:2px 8px 6px 28px;font-size:11px;color:#8aa4bd;');
+        const detail = el('div', 'display:none;padding:2px 8px 6px 0;font-size:11px;color:#8aa4bd;');
+        item.onClear = o.onClear || null;
+        item.noAlign = o.checkbox === false;
+        item.onPaint = () => {
+            if (!item.dlBtn) return;
+            const st = item.state;
+            if (st === 'pending') item.dlBtn.setShown(null, item.stateTip || '');
+            else item.dlBtn.setShown(STATE_ICONS[st], (item.stateTip ? item.stateTip + '\n' : '') + (STATE_TIPS[st] || ''), st === 'downloading');
+            item.dlBtn.style.visibility = (item.avail === 'ok' || item.partial || st !== 'pending') ? 'visible' : 'hidden';
+        };
         Object.assign(item, { rowEl: row, detailEl: detail, selBox: selBox, stateEl: stateEl, availEl: availEl, progEl: progEl, dlBtn: dlBtn, copyBtn: copyBtn });
         return { row: row, detail: detail };
     }
@@ -2480,12 +3102,30 @@
             'Falls back to a small window, then a tab, when the site forbids framing.');
 
         const cur = loadSettings();
+        const linkRow = el('label', 'display:flex;align-items:center;gap:6px;');
+        linkRow.title = 'What the 🔗 buttons next to each mod do.';
+        const linkSel = document.createElement('select');
+        linkSel.style.cssText = 'background:#16202d;color:#c7d5e0;border:1px solid #2a475e;border-radius:3px;font-size:11px;padding:1px 3px;';
+        [['open', 'Open the mod page'], ['copy', 'Copy the link']].forEach(([v, t]) => {
+            const o = document.createElement('option');
+            o.value = v;
+            o.textContent = t;
+            linkSel.appendChild(o);
+        });
+        linkSel.value = cur.linkAction;
+        linkSel.onchange = () => saveSettings({ linkAction: linkSel.value });
+        linkRow.appendChild(document.createTextNode('🔗 button does'));
+        linkRow.appendChild(linkSel);
+        wrap.appendChild(linkRow);
+        add('showLinkButtons', '🔗 Show links', 'Shows the 🔗 button of every mod and the Copy links button. Off: they are hidden.');
+
         const methodRow = el('label', 'display:flex;align-items:center;gap:6px;');
-        methodRow.title = 'Browser: the link goes straight to the browser, so download managers can take it (completion can\'t be tracked). ' +
-            'Script: the script downloads it, tracks it and can resume it.';
+        methodRow.title = 'Parts: the file is fetched in parts, stored on disk, tracked and resumable (several at once if multipart is on). ' +
+            'Browser: the link goes straight to the browser, so download managers can take it (completion can\'t be tracked). ' +
+            'Script: the userscript manager downloads it, with the parts method as backup.';
         const select = document.createElement('select');
         select.style.cssText = 'background:#16202d;color:#c7d5e0;border:1px solid #2a475e;border-radius:3px;font-size:11px;padding:1px 3px;';
-        [['browser', 'Browser (download managers can take over)'], ['script', 'Script (tracked, resumable)']].forEach(([v, t]) => {
+        [['chunked', 'Parts (tracked, resumable)'], ['browser', 'Browser (download managers can take over)'], ['script', 'Script: browser manager first, then parts']].forEach(([v, t]) => {
             const o = document.createElement('option');
             o.value = v;
             o.textContent = t;
@@ -2497,6 +3137,11 @@
         methodRow.appendChild(select);
         wrap.appendChild(methodRow);
 
+        add('multipartDownloads', 'Multipart downloads (several parts at once)', 'Off: parts are fetched one after another. On: several at once, adapting to the speed; shows the part size and parallel parts options.');
+        const multiFields = el('div', 'display:flex;gap:14px;flex-wrap:wrap;');
+        const showMulti = () => { multiFields.style.display = loadSettings().multipartDownloads ? 'flex' : 'none'; };
+        showMulti();
+        document.addEventListener('mirror-settings', showMulti);
         const nums = el('div', 'display:flex;gap:14px;flex-wrap:wrap;');
         const keep = makeNumberField('Keep stored parts (min)', cur.partialMaxAgeMinutes, 1, undefined,
             'Stored parts of an interrupted download are deleted this long after the last new part arrived.');
@@ -2504,6 +3149,15 @@
             'When this is exceeded, the oldest stored download is cleared.');
         keep.input.onchange = () => saveSettings({ partialMaxAgeMinutes: Math.max(1, Number(keep.input.value) || CONFIG.partialMaxAgeMinutes) });
         cap.input.onchange = () => saveSettings({ chunkStorageMaxGB: Math.max(1, Number(cap.input.value) || CONFIG.chunkStorageMaxGB) });
+        const part = makeNumberField('Part size (MB)', cur.chunkSizeMB, 1, 64,
+            'Size of each part of a fast download. Bigger parts mean fewer requests; smaller ones adapt quicker.');
+        const par = makeNumberField('Max parallel parts', cur.maxParallelParts, 1, 16,
+            'The most parts fetched at once. It starts with 3 and adds more while that makes the download faster.');
+        part.input.onchange = () => saveSettings({ chunkSizeMB: clamp(Number(part.input.value) || CONFIG.chunkSizeMB, 1, 64) });
+        par.input.onchange = () => saveSettings({ maxParallelParts: clamp(parseInt(par.input.value, 10) || CONFIG.maxParallelParts, 1, 16) });
+        multiFields.appendChild(part.wrap);
+        multiFields.appendChild(par.wrap);
+        wrap.appendChild(multiFields);
         nums.appendChild(keep.wrap);
         nums.appendChild(cap.wrap);
         wrap.appendChild(nums);
@@ -2524,8 +3178,10 @@
         const line = el('div', 'display:flex;align-items:center;gap:6px;height:30px;');
         const toggle = makeToggle(UI_LABEL + ' ▸');
         toggle.style.flex = 'none';
-        const cellBox = el('div', 'flex:1;min-width:0;height:30px;box-sizing:border-box;background:#16202d;border-radius:4px;padding:3px;');
-        const noticeEl = el('span', 'font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:40%;display:none;flex:none;');
+        const cellBox = el('div', 'flex:1;min-width:0;height:30px;box-sizing:border-box;background:#16202d;border-radius:4px;padding:3px;display:none;');
+        const spacer = el('div', 'flex:1;');
+        // The status line always keeps its space (beside the settings button), so the box never resizes
+        const noticeEl = el('div', 'flex:none;width:34%;min-width:0;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;');
         const gearBtn = makeToggle('⚙');
         gearBtn.title = 'Options';
         gearBtn.style.flex = 'none';
@@ -2537,10 +3193,9 @@
 
         let open = false;
         let configOpen = false;
-        let confirmForce = false;
         let retryRound = 0;
 
-        const banner = createVerifyBanner(() => runCheck());
+        const banner = createVerifyBanner(() => runCheck(), () => open);
         const notices = createNotices(() => {
             const list = notices.list().filter((n) => n.text);
             noticeEl.textContent = '';
@@ -2548,23 +3203,15 @@
                 if (i) noticeEl.appendChild(el('span', 'color:#8aa4bd;', ' | '));
                 noticeEl.appendChild(el('span', 'color:' + n.color + ';', `${n.emoji} ${n.text}`));
             });
-            noticeEl.style.display = list.length ? '' : 'none';
+            noticeEl.title = list.map((n) => `${n.emoji} ${n.text}`).join('\n');
         });
         const notifier = makeNotifier(notices);
 
         const cell = buildItemRow(item, {
             list: true,
             checkbox: false,
-            onState: () => {
-                if (item.state === 'waiting' && item.release) { item.release(); return; }
-                if (item.state === 'done' || item.state === 'had') {
-                    forgetDownload(item.id);
-                    paintState(item, 'pending');
-                } else if (item.state === 'started') {
-                    recordDownload(item.id, item.title, '', 'marked by you');
-                    paintState(item, 'had', 'Marked as downloaded by you. Click to mark as not downloaded.');
-                }
-            },
+            onState: () => buttonClick(),
+            onClear: () => paintState(item, 'pending'),
             onDownload: () => doDownload(),
             onCopy: () => copyMirrorLink(item, notifier),
             onDetail: () => applyVisibility()
@@ -2572,12 +3219,30 @@
         cellBox.appendChild(cell.row);
         cell.detail.style.padding = '0';
         detailBox.appendChild(cell.detail);
+
+        function cancelDownload() {
+            item.cancelFlag = true;
+            item.aborts.forEach((f) => { try { f(); } catch (e) { /* ignore */ } });
+            notices.set('run', '⏹', 'Stopping...', COLORS.working);
+        }
+
+        // Clicking an active download stops it (any other status is cleared)
+        function buttonClick() {
+            const st = item.state;
+            if (st === 'waiting' && item.release) { item.release(); return; }
+            if (st === 'waiting' || st === 'downloading') { cancelDownload(); return; }
+            if (st === 'complete') forgetDownload(item.id);
+            paintState(item, 'pending');
+        }
+
         paintAvail(item, 'unknown');
-        if (isVerified(getHistory(), item.id)) paintState(item, 'had', 'Download finished earlier. Click to mark as not downloaded.');
-        item.onRecheck = () => { clearAvail([item.id]); item.availBy = {}; runCheck(); };
+        item.onRecheck = () => {
+            if (item.state !== 'waiting' && item.state !== 'downloading') paintState(item, 'pending');
+            clearAvail([item.id]); item.availBy = {}; runCheck();
+        };
         partialGet(item.id).then((m) => { if (m) { item.partial = m; paintPartial(item); applyVisibility(); } });
 
-        [toggle, cellBox, noticeEl, gearBtn].forEach((n) => line.appendChild(n));
+        [toggle, cellBox, spacer, noticeEl, gearBtn].forEach((n) => line.appendChild(n));
         root.appendChild(line);
         root.appendChild(banner);
         root.appendChild(detailBox);   // providers first, then the settings
@@ -2587,17 +3252,20 @@
         function applyVisibility() {
             const hasBlock = verifier.list().length > 0;
             const ok = item.avail === 'ok' || !!item.partial;
-            root.style.display = (ok || hasBlock) ? '' : 'none';
+            root.style.display = (ok || hasBlock || verifier.dismissed.size) ? '' : 'none';
             const body = open && ok;
-            cellBox.style.visibility = body ? 'visible' : 'hidden';
-            cellBox.style.pointerEvents = body ? '' : 'none';
+            cellBox.style.display = body ? '' : 'none';
+            spacer.style.display = body ? 'none' : '';
             gearBtn.style.visibility = open ? 'visible' : 'hidden';
             detailBox.style.display = body && item.detailOpen ? 'block' : 'none';
             configPanel.style.display = open && configOpen ? 'block' : 'none';
             toggle.textContent = UI_LABEL + (hasBlock ? ' ⚠' : '') + (open ? ' ▾' : ' ▸');
             styleToggle(toggle, open);
+            alignDetails(item);
+            banner.render();
         }
         verifier.onChange(applyVisibility);
+        document.addEventListener('mirror-settings', () => applyVisibility());
 
         toggle.onclick = () => {
             open = !open;
@@ -2607,20 +3275,17 @@
         gearBtn.onclick = () => { configOpen = !configOpen; applyVisibility(); };
 
         async function doDownload() {
-            if (isVerified(getHistory(), workshopId) && !confirmForce && !item.partial) {
-                confirmForce = true;
-                notifier.warn('You already downloaded this one. Click ⬇ again to download it anyway.');
-                return;
-            }
-            confirmForce = false;
-
             notices.set('run', '⏳', 'Looking for a download...', COLORS.working);
-            setDisabled(item.dlBtn, true);
-            paintState(item, 'fetching');
+            item.cancelFlag = false;
+            item.aborts = [];
+            item.lastBytes = 0;
+            paintState(item, 'waiting');
 
             const ctx = {
                 activeTab: true,
                 allowTab: true,
+                shouldAbort: () => item.cancelFlag,
+                registerAbort: (fn) => { item.aborts.push(fn); },
                 onRetry: (r) => notices.set('run', '↻', `${r.error.message} - retrying in ${Math.round(r.delayMs / 1000)}s (${r.attempt + 1}/${r.max})`, COLORS.working),
                 onProvider: (p) => notices.set('run', '⏳', `Requesting a download from ${p.name}...`, COLORS.working),
                 onProviderResult: (p, st, msg) => { if (st === 'missing') cacheProviderAvail(workshopId, p.id, st, msg); },
@@ -2628,7 +3293,7 @@
                     if (phase === 'probing') notices.set('run', '⏳', 'Checking the download link...', COLORS.working);
                     else if (phase === 'downloading') { paintState(item, 'downloading'); notices.set('run', '⬇', 'Downloading...', COLORS.working); }
                     else if (phase === 'tab') {
-                        paintState(item, 'waiting', 'Waiting for the page to close. Click to stop waiting.');
+                        paintState(item, 'waiting', 'Waiting for the page to close.');
                         notices.set('run', '🔗', 'Opened for you - finish the download there', COLORS.working);
                     }
                 },
@@ -2641,20 +3306,22 @@
                 const via = PROVIDERS[result.provider] ? PROVIDERS[result.provider].name : '';
                 notices.clear('run');
                 if (result.kind === 'verified') {
-                    recordDownload(item.id, item.title, result.file, 'download', result.provider);
-                    paintState(item, 'done', `Download finished via ${via}: ${result.file}. Click to mark as not downloaded.`);
+                    recordDownload(item.id, item.title, result.file, 'download', result.provider, item.lastBytes);
+                    paintState(item, 'complete', `Download finished via ${via}: ${result.file}.`);
                     notices.set('done', '✅', `Download finished via ${via}`, COLORS.ok, 8000);
                 } else {
-                    paintState(item, 'started', startedTip(result, via));
-                    notices.set('done', '🟡', startedNote(result, via), COLORS.working, 12000);
+                    paintState(item, 'pending', startedTip(result, via)); // can't be verified: ready for another go
+                    notices.set('done', '↗', startedNote(result, via), COLORS.working, 12000);
                 }
             } catch (e) {
                 notices.clear('run');
-                if (e && e.cancelled) paintState(item, 'pending');
-                else { paintState(item, 'error', e.message); notices.set('error', '❌', e.message, COLORS.error, 15000); }
+                if (e && e.cancelled) {
+                    paintState(item, 'pending');
+                    notices.set('done', '⏹', 'Stopped' + (item.partial ? ' - the parts so far are kept, click the yellow ⬇ to resume' : ''), COLORS.info, 8000);
+                } else { paintState(item, 'error', e.message); notices.set('error', '❌', e.message, COLORS.error, 15000); }
             } finally {
                 item.release = null;
-                setDisabled(item.dlBtn, false);
+                closePageWindow();
                 await syncPartial(item);
                 applyVisibility();
             }
@@ -2739,6 +3406,7 @@
         let history = getHistory();
         const settings = loadSettings();
         const activeAborts = new Set();
+        let batchTried = null; // ids a running "Download all" has already attempted
 
         // ----- elements -----
 
@@ -2746,16 +3414,14 @@
         const headRow = el('div', 'display:flex;gap:6px;align-items:center;flex-wrap:wrap;');
         const toggleBtn = makeToggle(UI_LABEL + ' ▸');
         const bundleBtn = makeToggle('Download Bundled Collection');
-        bundleBtn.style.background = '#4a89b8';
-        bundleBtn.style.display = 'none';
-        bundleBtn.title = 'Downloads every mod SkyMods lists for this collection, one after another';
+        bundleBtn.style.cssText += ';background:#4a89b8;color:#fff;font-weight:600;text-shadow:0 1px 1px rgba(0,0,0,0.35);padding:4px 10px;font-size:12px;display:none;';
         const gearBtn = makeToggle('⚙');
         gearBtn.title = 'Options';
         gearBtn.style.marginLeft = 'auto';
         gearBtn.style.display = 'none';
         [toggleBtn, bundleBtn, gearBtn].forEach((b) => headRow.appendChild(b));
 
-        const banner = createVerifyBanner(() => recheckBlocked());
+        const banner = createVerifyBanner(() => recheckBlocked(), () => blockOpen);
         const block = el('div', 'display:none;margin-top:6px;padding:4px 10px 8px;background:#1b2838;border-radius:4px;color:#c7d5e0;');
 
         // "Mod list" line: the fold button with its summary on the left, the list actions on the right
@@ -2789,7 +3455,7 @@
         const cancelBtn = smallButton('Cancel', 'danger');
         retryBtn.style.display = 'none';
         cancelBtn.style.display = 'none';
-        [downloadBtn, retryBtn, cancelBtn].forEach((b) => bottomRow.appendChild(b));
+        [downloadBtn, cancelBtn, retryBtn].forEach((b) => bottomRow.appendChild(b));
 
         const configPanel = el('div', 'display:none;margin-top:6px;padding:6px 8px;background:#16202d;border:1px solid #2a475e;border-radius:4px;font-size:11px;color:#c7d5e0;');
         const schedRow = el('div', 'display:flex;gap:14px;align-items:center;flex-wrap:wrap;');
@@ -2873,9 +3539,10 @@
         // The block only exists once a source has confirmed a mod or the whole collection
         // (or while a human check is waiting to be passed).
         function updateRootVisibility() {
+            banner.render();
             const anyOk = items.some((i) => i.avail === 'ok');
             const hasBlock = verifier.list().length > 0;
-            root.style.display = (anyOk || bundle || hasBlock) ? '' : 'none';
+            root.style.display = (anyOk || bundle || hasBlock || verifier.dismissed.size) ? '' : 'none';
             const showList = anyOk || !!bundle;
             listHead.style.display = showList ? 'flex' : 'none';
             listActions.style.display = showList && listOpen ? 'flex' : 'none';
@@ -2883,12 +3550,15 @@
             bottomRow.style.display = showList && listOpen && anyOk ? 'flex' : 'none';
             bundleBtn.style.display = bundle && blockOpen ? '' : 'none';
             gearBtn.style.display = blockOpen ? '' : 'none';
+            copyBtn.style.display = loadSettings().showLinkButtons ? '' : 'none';
+            items.forEach(alignDetails);
             configPanel.style.display = blockOpen && configOpen ? 'block' : 'none';
             toggleBtn.textContent = UI_LABEL + (hasBlock ? ' ⚠' : '') + (blockOpen ? ' ▾' : ' ▸');
             styleToggle(toggleBtn, blockOpen);
             renderListHead();
         }
         verifier.onChange(updateRootVisibility);
+        document.addEventListener('mirror-settings', () => updateRootVisibility());
 
         const refreshSummary = updateRootVisibility;
 
@@ -2936,19 +3606,36 @@
             refreshAvail(item);
         }
 
+        // Clears a finished/failed status so the mod can be downloaded (again); a running batch picks it up
+        function clearItemStatus(item, keepRow) {
+            if (item.state === 'waiting' || item.state === 'downloading') return;
+            if (item.state === 'complete') {
+                forgetDownload(item.id);
+                history = getHistory();
+            }
+            if (item.state !== 'pending' || keepRow) setItemState(item, 'pending');
+            if (batchTried) batchTried.delete(item.id);
+            const noDl = item.avail === 'missing' || item.avail === 'error';
+            setSelected(item, !noDl, noDl ? NOT_AVAIL : '');
+        }
+
+        // Status icons of finished/failed downloads go away on a recheck (and aren't restored on a reload);
+        // what was downloaded is still remembered, shown in the details, and unchecked here
+        function clearStatus(item) {
+            if (item.state === 'waiting' || item.state === 'downloading' || item.state === 'pending') return;
+            setItemState(item, 'pending');
+        }
+
         function markHad(item) {
-            if (item.state === 'fetching' || item.state === 'downloading' || item.state === 'waiting') return;
-            const entry = history[item.id];
-            const when = entry ? new Date(entry.time).toLocaleString() : '';
-            setItemState(item, 'had', `Download finished earlier (${when}). Click to mark as not downloaded.`);
+            if (item.state === 'downloading' || item.state === 'waiting') return;
             setSelected(item, false, 'already downloaded');
         }
 
         function setBusy(value) {
             busy = value;
-            [downloadBtn, retryBtn, bundleBtn].forEach((b) => setDisabled(b, value));
+            [retryBtn, bundleBtn].forEach((b) => setDisabled(b, value));
+            downloadBtn.style.display = value ? 'none' : '';
             [recheckBtn, copyBtn].forEach((b) => { b.disabled = value; b.style.opacity = value ? '0.5' : '1'; });
-            items.forEach((i) => setDisabled(i.dlBtn, value));
             [concField, batchField, pauseField].forEach((f) => { f.input.disabled = value; });
             cancelBtn.style.display = value ? '' : 'none';
         }
@@ -2963,34 +3650,30 @@
                         item.release(); // stop waiting for this page and move on
                         return;
                     }
-                    if (busy) return;
-                    if (item.state === 'done' || item.state === 'had') {
-                        forgetDownload(item.id);
-                        history = getHistory();
-                        setItemState(item, 'pending');
-                        const noDl = item.avail === 'missing' || item.avail === 'error';
-                        setSelected(item, !noDl, noDl ? NOT_AVAIL : '');
-                    } else if (item.state === 'started') {
-                        recordDownload(item.id, item.title, '', 'marked by you');
-                        history = getHistory();
-                        setItemState(item, 'had', 'Marked as downloaded by you. Click to mark as not downloaded.');
-                        setSelected(item, false, 'already downloaded');
+                    // Clicking an active download stops just that one
+                    if (item.state === 'waiting' || item.state === 'downloading') {
+                        if (item.abort) item.abort();
+                        return;
                     }
+                    clearItemStatus(item);
                 },
+                onClear: () => clearItemStatus(item, true),
                 onDownload: () => { if (!busy) processItems([item], false); },
                 onSelect: (checked) => {
                     item.selected = checked;
                     item.skipReason = checked ? '' : 'unchecked';
+                    if (checked && batchTried) batchTried.delete(item.id); // checked back in: a running batch picks it up again
                     refreshSummary();
                 },
                 onCopy: () => copyMirrorLink(item, notifier)
             });
             item.onRecheck = () => {
-                if (busy || checking) return;
+                if (busy) return;
                 clearAvail([item.id]);
                 item.availBy = {};
+                clearStatus(item);
                 setAvail(item, 'unknown');
-                runAvailabilityCheck([item]);
+                whenIdle(() => runAvailabilityCheck([item]));
             };
             const wrap = el('div', 'border-bottom:1px solid #1b2838;');
             wrap.appendChild(cell.row);
@@ -3030,11 +3713,11 @@
                 if (checkAbort) return;
                 if (item.avail !== 'ok') setAvail(item, 'checking');
                 try {
-                    const r = await checkItemAvailability(item, { shouldAbort: () => checkAbort });
+                    const r = await withDeadline(checkItemAvailability(item, { shouldAbort: () => checkAbort }), 90000);
                     applyCheckResult(item, r);
                 } catch (e) {
-                    item.avail = 'unknown';
-                    refreshAvail(item);
+                    if (e && e.retryable) applyCheckResult(item, { status: 'error', message: e.message, by: item.availBy || {} });
+                    else { item.avail = 'unknown'; refreshAvail(item); }
                 }
             };
 
@@ -3064,12 +3747,21 @@
                 if (!bundle && !items.some((i) => i.avail === 'ok')) startup();
                 else runAvailabilityCheck(targets);
             };
-            if (checking) { checkAbort = true; setTimeout(go, 600); } else go();
+            whenIdle(go);
+        }
+
+        // Starts `fn` once a running check has stopped (it is asked to; a stuck one is given up on)
+        function whenIdle(fn, tries) {
+            const n = tries || 0;
+            if (!checking) { fn(); return; }
+            checkAbort = true;
+            if (n > 100) { checking = false; fn(); return; }
+            setTimeout(() => whenIdle(fn, n + 1), 300);
         }
 
         // Source list changed: answers may differ now
         function recheckAll() {
-            items.forEach((i) => refreshAvail(i));
+            items.forEach((i) => { clearStatus(i); refreshAvail(i); });
             if (!items.some((i) => i.avail === 'ok')) startup();
             else runAvailabilityCheck(items.filter(isIncomplete));
         }
@@ -3087,7 +3779,6 @@
                     bundleFailed = !!(res && res.failed);
                     bundle = res && !res.failed ? res : null;
                     if (bundle) {
-                        bundleBtn.textContent = `Download Bundled Collection (${bundleQueue().length})`;
                         if (!listTouched) listOpen = false;
                     }
                 }
@@ -3128,8 +3819,9 @@
                 notifier.error('None of the mods in SkyMods\' list are in this collection.');
                 return;
             }
-            queue.forEach((i) => { if (!i.selected) setSelected(i, true); });
-            processItems(queue, true, { only: bundle.provider.id });
+            // Independent of the checkboxes and of "Download all": it takes the mirror's bundle as it lists it
+            // (no selection changes, no mod list file)
+            processItems(queue, false, { only: bundle.provider.id });
         }
 
         async function processItems(queue, writeList, opts) {
@@ -3161,9 +3853,11 @@
                 }
             }
 
-            queue.forEach((i) => setItemState(i, 'pending'));
+            queue.forEach((i) => { if (i.state !== 'pending') setItemState(i, 'pending'); });
 
             const shouldAbort = () => cancelled;
+            const dynamic = !!writeList && !(opts && opts.only);
+            batchTried = dynamic ? new Set(queue.map((i) => i.id)) : null;
             const run = { total: queue.length, finished: 0, active: 0, verified: 0, started: 0, manual: 0, failed: 0, notice: '' };
 
             const renderRun = () => {
@@ -3172,13 +3866,21 @@
             };
 
             const worker = async (item) => {
+                if (dynamic && !item.selected) { run.finished++; return; } // unchecked while it waited its turn
                 run.active++;
-                setItemState(item, 'fetching');
+                item.cancelFlag = false;
+                item.aborts = [];
+                item.lastBytes = 0;
+                item.abort = () => {
+                    item.cancelFlag = true;
+                    item.aborts.forEach((f) => { try { f(); } catch (e) { /* ignore */ } });
+                };
+                setItemState(item, 'waiting');
                 renderRun();
 
                 const firstProvider = getEnabledProviders()[0];
                 const ctx = {
-                    shouldAbort: shouldAbort,
+                    shouldAbort: () => cancelled || item.cancelFlag,
                     activeTab: single,
                     only: opts && opts.only,
                     // A page that has to be opened can't be tracked or verified: only do that
@@ -3208,7 +3910,7 @@
                         }
                     },
                     onProgress: (pct) => paintProgress(item, pct),
-                    registerAbort: (fn) => activeAborts.add(fn),
+                    registerAbort: (fn) => { activeAborts.add(fn); item.aborts.push(fn); },
                     registerRelease: (fn) => { item.release = fn; }
                 };
 
@@ -3216,14 +3918,13 @@
                     const result = await downloadWithProviders(item, ctx);
                     const via = PROVIDERS[result.provider] ? PROVIDERS[result.provider].name : '';
                     if (result.kind === 'verified') {
-                        recordDownload(item.id, item.title, result.file, 'download', result.provider);
+                        recordDownload(item.id, item.title, result.file, 'download', result.provider, item.lastBytes);
                         history = getHistory();
-                        setItemState(item, 'done', `Download finished via ${via}: ${result.file}. Click to mark as not downloaded.`);
+                        setItemState(item, 'complete', `Download finished via ${via}: ${result.file}. Click to mark as not downloaded.`);
                         setSelected(item, false, 'already downloaded');
                         run.verified++;
                     } else {
-                        const tip = startedTip(result, via);
-                        setItemState(item, 'started', tip);
+                        setItemState(item, 'pending', startedTip(result, via)); // can't be verified: ready again
                         run.started++;
                     }
                     run.notice = '';
@@ -3239,6 +3940,7 @@
                     }
                 } finally {
                     item.release = null;
+                    item.abort = null;
                     await syncPartial(item);
                     run.active--;
                     run.finished++;
@@ -3246,22 +3948,37 @@
                 }
             };
 
-            await runBatches(queue, {
+            const batchCfg = {
                 concurrency: sched.concurrency,
                 batchSize: sched.batchSize,
                 pauseMs: sched.batchPause * 1000,
                 shouldStop: shouldAbort,
                 onPause: (s) => { run.notice = `pausing ${s}s between batches`; renderRun(); }
-            }, worker);
+            };
+            await runBatches(queue, batchCfg, worker);
+
+            // "Download all" is only done once every checked mod that can be downloaded has been:
+            // mods checked back in (or whose status was cleared) meanwhile are picked up too.
+            while (dynamic && !cancelled) {
+                const more = items.filter((i) => i.selected && i.avail === 'ok' && !batchTried.has(i.id) &&
+                    i.state !== 'waiting' && i.state !== 'downloading');
+                if (!more.length) break;
+                more.forEach((i) => { batchTried.add(i.id); if (i.state !== 'pending') setItemState(i, 'pending'); });
+                run.total += more.length;
+                renderRun();
+                await runBatches(more, batchCfg, worker);
+            }
+            batchTried = null;
+            closePageWindow(); // the reused window isn't needed any more
 
             activeAborts.clear();
             items.forEach((i) => {
-                if (i.state === 'fetching' || i.state === 'downloading' || i.state === 'waiting') setItemState(i, 'pending');
+                if (i.state === 'downloading' || i.state === 'waiting') setItemState(i, 'pending');
             });
 
             const parts = [];
             if (run.verified) parts.push(`${run.verified} downloaded and finished`);
-            if (run.started) parts.push(`${run.started} sent to the browser or opened (🟡 can't be verified; click it to mark as downloaded)`);
+            if (run.started) parts.push(`${run.started} sent to the browser or opened (can't be verified; hover ${'•'} for details)`);
             if (run.manual) parts.push(`${run.manual} need a manual download (🖱 - use the ⬇ button on the row)`);
             if (run.failed) parts.push(`${run.failed} failed (hover ❌ for the reason)`);
             const msg = `Done: ${parts.join(', ') || 'nothing downloaded'}.${cancelled ? ' Cancelled.' : ''}${listNote}`;
@@ -3307,8 +4024,8 @@
         recheckBtn.onclick = () => {
             if (busy) return;
             clearAvail(items.map((i) => i.id));
-            items.forEach((i) => { i.availBy = {}; setAvail(i, 'unknown'); });
-            runAvailabilityCheck(items.slice());
+            items.forEach((i) => { i.availBy = {}; clearStatus(i); setAvail(i, 'unknown'); });
+            whenIdle(() => runAvailabilityCheck(items.slice()));
         };
         copyBtn.onclick = async () => {
             const pool = selectedItems().filter((i) => i.avail === 'ok');
@@ -3325,7 +4042,7 @@
             clearHistory();
             history = {};
             items.forEach((i) => {
-                if (i.state === 'had') {
+                if (i.state === 'complete') {
                     setItemState(i, 'pending');
                     if (i.avail !== 'missing' && i.avail !== 'error') setSelected(i, true);
                 }
@@ -3356,17 +4073,28 @@
     // Init
     // ---------------------------------------------------------------
 
+    // On a mirror site: only the bridge runs
+    if (BRIDGE_HOSTS.includes(location.hostname)) {
+        startBridgeWorker();
+        return;
+    }
+
     // Test hook: lets a test harness reach the internals without building any UI.
     if (window.__MIRROR_TEST__) {
         window.__MIRROR_TEST__.api = {
             normTitle, titleScore, titleSearchQueries, rankByTitle, steamIdsIn, findDownloadHref,
             parseSkymodsSearch, parseSkymodsPage, skymodsLocate, skymodsBases, checkItemAvailability, checkBundle,
             ggnetRequest, modsbaseLink, extractModsbaseLink, looksLikeChallenge, verifier, PROVIDERS,
-            skymodsInfo, getAppId, browserHeaders, runVerify, loadSettings,
+            skymodsInfo, getAppId, browserHeaders, runVerify, loadSettings, siteRequest,
             bufferedDownload, partialGet, partialList, partialDelete, attemptDownload
         };
         return;
     }
+
+    // Tells the windows this script opens that a Steam page still wants them (they close themselves otherwise)
+    const clientBeat = () => { try { GM_setValue('mirror:client', Date.now()); } catch (e) { /* ignore */ } };
+    clientBeat();
+    setInterval(clientBeat, 5000);
 
     function init() {
         if (isCollectionPage()) {

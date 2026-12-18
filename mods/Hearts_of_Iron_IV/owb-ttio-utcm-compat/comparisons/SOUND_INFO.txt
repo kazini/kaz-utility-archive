@@ -1,0 +1,11 @@
+SOUND FILES (all 8 are byte-identical in OWB and UTCM, so the rule picks TTIO)
+name | OWB/UTCM | TTIO
+
+click_debug_dog_01.wav | 1.920s/2ch | 1.920s/2ch | 1.806s/2ch
+click_debug_dog_02.wav | 1.920s/2ch | 1.920s/2ch | 1.806s/2ch
+click_debug_dog_03.wav | 1.920s/2ch | 1.920s/2ch | 1.806s/2ch
+click_debug_dog_04.wav | 1.920s/2ch | 1.920s/2ch | 1.806s/2ch
+confirm_dog.wav | 1.552s/1ch | 1.552s/1ch | 0.829s/2ch
+debug_dog_yelping_01.wav | 1.920s/2ch | 1.920s/2ch | 1.806s/2ch
+debug_dog_yelping_02.wav | 1.920s/2ch | 1.920s/2ch | 1.806s/2ch
+debug_dog_yelping_03.wav | 1.920s/2ch | 1.920s/2ch | 1.806s/2ch
